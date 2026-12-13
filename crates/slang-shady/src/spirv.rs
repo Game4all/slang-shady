@@ -40,6 +40,7 @@ pub(crate) struct SpirvInfo {
 enum Ty {
     Image { format: ImageFormat, storage: bool },
     Sampler,
+    SampledImage(u32),
     Array(u32),
     Pointer(u32),
 }
@@ -113,6 +114,9 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
                     },
                 );
             }
+            Op::TypeSampledImage => {
+                types.insert(arg(1)?, Ty::SampledImage(arg(2)?));
+            }
             Op::TypeSampler => {
                 types.insert(arg(1)?, Ty::Sampler);
             }
@@ -133,7 +137,7 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
                 }
                 _ => {}
             },
-            Op::Load | Op::AccessChain | Op::InBoundsAccessChain => {
+            Op::Load | Op::AccessChain | Op::InBoundsAccessChain | Op::Image => {
                 let source = resolve(&origin, arg(3)?);
                 origin.insert(arg(2)?, source);
             }
@@ -151,6 +155,12 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
                 if let Some(&(image, sampler)) = sampled_images.get(&arg(3)?) {
                     usage.entry(image).or_default().comparison = true;
                     usage.entry(sampler).or_default().comparison = true;
+                } else {
+                    // a combined image sampler is loaded and sampled as it is
+                    usage
+                        .entry(resolve(&origin, arg(3)?))
+                        .or_default()
+                        .comparison = true;
                 }
             }
             Op::ImageRead | Op::ImageSparseRead => {
@@ -185,7 +195,7 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
             Some(Ty::Pointer(pointee)) => types.get(pointee),
             _ => None,
         };
-        while let Some(Ty::Array(element)) = ty {
+        while let Some(Ty::Array(element) | Ty::SampledImage(element)) = ty {
             ty = types.get(element);
         }
 
@@ -241,7 +251,10 @@ pub(crate) fn apply_spirv_metadata(
             continue;
         };
         match &mut binding.kind {
-            BindingKind::Texture { sample_type, .. } if found.is_depth => {
+            BindingKind::Texture { sample_type, .. }
+            | BindingKind::CombinedImageSampler { sample_type, .. }
+                if found.is_depth =>
+            {
                 *sample_type = SampleType::Depth;
             }
             BindingKind::Sampler { comparison } => *comparison = found.is_comparison,

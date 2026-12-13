@@ -71,6 +71,13 @@ pub enum BindingKind {
         sample_type: SampleType,
         multisampled: bool,
     },
+    /// A texture and its sampler in one binding, like `Sampler2D`. [`SampleType::Depth`] also means
+    /// that it is sampled with depth comparison.
+    CombinedImageSampler {
+        dimension: TextureDimension,
+        sample_type: SampleType,
+        multisampled: bool,
+    },
     /// Format and access come from the SPIR-V.
     StorageTexture {
         dimension: TextureDimension,

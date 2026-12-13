@@ -87,6 +87,33 @@ fn spirv_fills_in_depth_comparison_and_storage_details() {
 }
 
 #[test]
+fn spirv_marks_depth_compared_combined_image_samplers() {
+    let spirv = testdata::get_shader_fixture_spirv("combined");
+    let reflection = ShaderReflection::from_sources(
+        &testdata::get_shader_fixture_reflection_data("combined"),
+        Some(&spirv),
+    )
+    .unwrap();
+    let sample_type = |name| match kind(&reflection, name) {
+        BindingKind::CombinedImageSampler { sample_type, .. } => sample_type,
+        other => panic!("{name} is {other:?}"),
+    };
+
+    assert_eq!(sample_type("shadow"), SampleType::Depth);
+    for name in ["material.albedo", "color", "many", "sky"] {
+        assert_eq!(
+            sample_type(name),
+            SampleType::Float { filterable: true },
+            "{name}"
+        );
+    }
+    let entry = &reflection.entry_points["csMain"];
+    for binding in &reflection.bindings {
+        assert_eq!(entry.uses(binding.slot()), Some(true), "{}", binding.name);
+    }
+}
+
+#[test]
 fn spirv_lists_the_slots_each_entry_point_uses() {
     let reflection = fill(true);
     let entry = &reflection.entry_points["csMain"];

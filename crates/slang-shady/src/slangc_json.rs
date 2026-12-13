@@ -323,13 +323,8 @@ fn binding_kind(path: &str, ty: &TypeLayout) -> Result<BindingKind, UnsupportedT
     match ty.kind.as_str() {
         "constantBuffer" => Ok(BindingKind::UniformBuffer),
         "samplerState" => Ok(BindingKind::Sampler { comparison: false }),
+        "resource" if ty.combined => combined_kind(path, ty),
         "resource" => {
-            if ty.combined {
-                return Err(build_unsupported(
-                    path,
-                    "combined image samplers, declare a Texture and a SamplerState instead",
-                ));
-            }
             let shape = ty.base_shape.as_deref().unwrap_or("");
             match shape {
                 "structuredBuffer" | "byteAddressBuffer" => {
@@ -343,6 +338,22 @@ fn binding_kind(path: &str, ty: &TypeLayout) -> Result<BindingKind, UnsupportedT
             }
         }
         other => Err(build_unsupported(path, format!("type kind `{other}`"))),
+    }
+}
+
+fn combined_kind(path: &str, ty: &TypeLayout) -> Result<BindingKind, UnsupportedType> {
+    let shape = ty.base_shape.as_deref().unwrap_or("");
+    match texture_kind(path, shape, ty)? {
+        BindingKind::Texture {
+            dimension,
+            sample_type,
+            multisampled,
+        } => Ok(BindingKind::CombinedImageSampler {
+            dimension,
+            sample_type,
+            multisampled,
+        }),
+        _ => Err(build_unsupported(path, "combined storage textures")),
     }
 }
 
@@ -496,6 +507,25 @@ mod tests {
     }
 
     #[test]
+    fn combined_image_samplers_are_one_binding() {
+        let module = one_param(
+            r#"{ "name": "t", "binding": { "kind": "descriptorTableSlot", "index": 0 },
+                 "type": { "kind": "array", "elementCount": 2, "elementType":
+                     { "kind": "resource", "baseShape": "texture2D", "array": true, "combined": true } } }"#,
+        );
+        let t = binding(&module, "t");
+        assert_eq!(t.count, NonZeroU32::new(2));
+        assert_eq!(
+            t.kind,
+            BindingKind::CombinedImageSampler {
+                dimension: TextureDimension::D2Array,
+                sample_type: SampleType::Float { filterable: true },
+                multisampled: false,
+            }
+        );
+    }
+
+    #[test]
     fn texture_shapes_and_sample_types() {
         use TextureDimension as Dim;
         let cases = [
@@ -578,8 +608,8 @@ mod tests {
     fn unsupported_resources_are_reported_by_name() {
         for (ty, detail) in [
             (
-                r#""kind": "resource", "baseShape": "texture2D", "combined": true"#,
-                "combined",
+                r#""kind": "resource", "baseShape": "texture2D", "combined": true, "access": "readWrite""#,
+                "combined storage",
             ),
             (
                 r#""kind": "resource", "baseShape": "textureBuffer""#,

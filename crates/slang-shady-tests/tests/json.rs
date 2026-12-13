@@ -2,7 +2,7 @@
 
 use slang_shady::{
     Binding, ShaderReflection,
-    types::{BindingKind, SampleType, ShaderStage, VertexFormat},
+    types::{BindingKind, SampleType, ShaderStage, TextureDimension, VertexFormat},
 };
 use slang_shady_tests as testdata;
 
@@ -93,6 +93,32 @@ fn parameter_block_gets_its_own_set_with_an_implicit_buffer() {
     ));
     assert_eq!(module.entry_points["csMain"].workgroup_size, [8, 8, 1]);
     assert_eq!(module.immediates, None);
+}
+
+#[test]
+fn combined_image_samplers() {
+    let module = load(&testdata::get_shader_fixture_reflection_data("combined"));
+
+    let combined = |dimension| BindingKind::CombinedImageSampler {
+        dimension,
+        sample_type: SampleType::Float { filterable: true },
+        multisampled: false,
+    };
+    for (name, slot, dimension) in [
+        ("material.albedo", (0, 1), TextureDimension::D2),
+        ("color", (1, 0), TextureDimension::D2),
+        ("many", (1, 1), TextureDimension::D2),
+        ("sky", (1, 2), TextureDimension::Cube),
+        ("shadow", (1, 3), TextureDimension::D2),
+    ] {
+        let found = binding(&module, name);
+        assert_eq!(
+            (found.slot(), found.kind),
+            (slot, combined(dimension)),
+            "{name}"
+        );
+    }
+    assert_eq!(binding(&module, "many").count.map(|c| c.get()), Some(3));
 }
 
 #[test]
