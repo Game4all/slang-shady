@@ -23,7 +23,7 @@ fn reflection_round_trips_through_json() {
         );
         assert_eq!(a.attributes, b.attributes);
     }
-    assert_eq!(restored.immediate_size, original.immediate_size);
+    assert_eq!(restored.immediates, original.immediates);
     assert_eq!(restored.has_global_uniforms, original.has_global_uniforms);
     assert_eq!(restored.spirv_scanned, original.spirv_scanned);
     assert_eq!(restored.entry_points.len(), original.entry_points.len());
@@ -32,4 +32,20 @@ fn reflection_round_trips_through_json() {
         assert_eq!((a.stage, a.workgroup_size), (b.stage, b.workgroup_size));
         assert_eq!(a.used_bindings, b.used_bindings);
     }
+}
+
+#[test]
+fn immediates_round_trip_through_json() {
+    let spirv = testdata::get_shader_fixture_spirv("triangle");
+    let original = ShaderReflection::from_sources(
+        &testdata::get_shader_fixture_reflection_data("triangle"),
+        Some(&spirv),
+    )
+    .unwrap();
+    assert!(original.immediates.is_some());
+
+    let json = serde_json::to_string(&original).unwrap();
+    let restored: ShaderReflection = serde_json::from_str(&json).unwrap();
+
+    assert_eq!(restored.immediates, original.immediates);
 }

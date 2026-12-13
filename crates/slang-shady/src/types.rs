@@ -223,20 +223,34 @@ impl EntryPoint {
     }
 }
 
+/// The immediates (push constants) a shader uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ImmediateUsageInfo {
+    /// Size in bytes of the declared push constant block or of an entry point's `uniform`
+    /// parameters, whichever is larger.
+    pub size: u32,
+    /// Lists all stages that use push constants, from the block or `uniform` parameters.
+    /// Empty without SPIR-V 1.4+, since the reflection metadata does not say which ones use them.
+    pub stages: HashSet<ShaderStage>,
+}
+
 /// A reflection of a shader's bindings, push constants and entry points.
 ///
 /// ### Data sources
 ///
 /// - The `slangc` reflection metadata retrieves bindings, user attributes, push constants, and entry points.
-/// - The shader's SPIR-V (if provided) enables retrieving storage texture format and access, per-entry-point usages, and the loose globals buffer.
+/// - The shader's SPIR-V (if provided) enables retrieving storage texture format and access, per-entry-point usages, the loose globals buffer, and the push constant (aka immediate) stages.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShaderReflection {
     pub bindings: Vec<Binding>,
-    /// Size in bytes of the `[[vk::push_constant]]` block.
-    pub immediate_size: u32,
+    /// Information about used immediates (push constants), if any.
+    /// `None` if none are declared, or if SPIR-V 1.4+ shows that no entry point uses them.
+    pub immediates: Option<ImmediateUsageInfo>,
     /// Whether this shader contains loose uniform globals which aren't in a block.
     pub has_global_uniforms: bool,
+    /// Entry points, keyed by their name.
     pub entry_points: HashMap<String, EntryPoint>,
     /// Whether the SPIR-V was read.
     pub spirv_scanned: bool,

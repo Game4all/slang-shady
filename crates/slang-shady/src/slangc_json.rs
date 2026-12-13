@@ -7,8 +7,8 @@ use serde::Deserialize;
 use crate::{
     error::UnsupportedType,
     types::{
-        Attribute, AttributeArg, Binding, BindingKind, EntryPoint, SampleType, ShaderReflection,
-        ShaderStage, StorageAccess, TextureDimension, VertexFormat, VertexInput,
+        Attribute, AttributeArg, Binding, BindingKind, EntryPoint, ImmediateUsageInfo, SampleType,
+        ShaderReflection, ShaderStage, StorageAccess, TextureDimension, VertexFormat, VertexInput,
     },
 };
 
@@ -109,6 +109,7 @@ pub(crate) fn parse(json: &str) -> Result<SlangReflection, serde_json::Error> {
 impl SlangReflection {
     pub(crate) fn flatten(&self) -> Result<ShaderReflection, UnsupportedType> {
         let mut out = ShaderReflection::default();
+        let mut immediate_size = 0;
 
         for param in &self.parameters {
             let Some(binding) = &param.binding else {
@@ -123,7 +124,7 @@ impl SlangReflection {
                 }
                 "pushConstantBuffer" => {
                     let size = push_constant_size(&param.ty);
-                    out.immediate_size = out.immediate_size.max(size.next_multiple_of(4));
+                    immediate_size = immediate_size.max(size.next_multiple_of(4));
                 }
                 "uniform" => out.has_global_uniforms = true,
                 other => {
@@ -142,6 +143,11 @@ impl SlangReflection {
                 "compute" => Some(ShaderStage::Compute),
                 _ => None,
             };
+            if stage.is_some() {
+                let size = uniform_params_size(&entry.parameters);
+                immediate_size = immediate_size.max(size.next_multiple_of(4));
+            }
+
             let mut vertex_inputs = Vec::new();
             if stage == Some(ShaderStage::Vertex) {
                 for param in &entry.parameters {
@@ -160,6 +166,11 @@ impl SlangReflection {
             );
         }
 
+        // the json lists the globals for every entry point, used or not: only the SPIR-V has stages
+        out.immediates = (immediate_size > 0).then(|| ImmediateUsageInfo {
+            size: immediate_size,
+            stages: Default::default(),
+        });
         Ok(out)
     }
 }
@@ -181,6 +192,18 @@ fn push_constant_size(ty: &TypeLayout) -> u32 {
     fields
         .iter()
         .filter_map(|f| f.binding.as_ref())
+        .map(|b| b.offset + b.size)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Bytes taken by an entry point's `uniform` parameters, which slangc puts in push constants.
+fn uniform_params_size(params: &[VarLayout]) -> u32 {
+    params
+        .iter()
+        // a struct mixing data and resources lists several bindings
+        .flat_map(|p| p.binding.iter().chain(&p.bindings))
+        .filter(|b| b.kind == "uniform")
         .map(|b| b.offset + b.size)
         .max()
         .unwrap_or(0)
@@ -526,6 +549,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn uniform_entry_point_parameters_are_immediates() {
+        let module = load(
+            r#"{ "entryPoints": [
+                { "name": "cs", "stage": "compute", "parameters": [
+                    { "name": "a", "binding": { "kind": "uniform", "offset": 0, "size": 4 } },
+                    { "name": "s", "bindings": [
+                        { "kind": "descriptorTableSlot", "index": 0 },
+                        { "kind": "uniform", "offset": 16, "size": 6 } ] } ] },
+                { "name": "vs", "stage": "vertex", "parameters": [
+                    { "name": "pos", "binding": { "kind": "varyingInput" },
+                      "type": { "kind": "scalar", "scalarType": "float32" } } ] }
+            ] }"#,
+        );
+        assert_eq!(
+            module.immediates,
+            Some(ImmediateUsageInfo {
+                size: 24,
+                stages: Default::default()
+            })
+        );
     }
 
     #[test]

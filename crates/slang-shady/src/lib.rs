@@ -11,5 +11,6 @@ pub mod types;
 pub use error::{ReflectionError, SpirvError, UnsupportedType};
 pub use spirv::get_spirv_words;
 pub use types::{
-    Attribute, AttributeArg, Binding, EntryPoint, GLOBALS_NAME, ShaderReflection, Slot, VertexInput,
+    Attribute, AttributeArg, Binding, EntryPoint, GLOBALS_NAME, ImmediateUsageInfo,
+    ShaderReflection, Slot, VertexInput,
 };

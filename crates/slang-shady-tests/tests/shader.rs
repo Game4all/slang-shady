@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use slang_shady::{
     Binding, GLOBALS_NAME, ReflectionError, ShaderReflection, Slot,
-    types::{BindingKind, SampleType, StorageAccess, StorageFormat, TextureDimension},
+    types::{BindingKind, SampleType, ShaderStage, StorageAccess, StorageFormat, TextureDimension},
 };
 use slang_shady_tests as testdata;
 
@@ -96,6 +96,61 @@ fn spirv_lists_the_slots_each_entry_point_uses() {
     assert_eq!(entry.uses((1, 1)), Some(true));
     assert_eq!(entry.uses((2, 0)), Some(false));
     assert_eq!(entry.workgroup_size, [8, 8, 1]);
+}
+
+#[test]
+fn spirv_narrows_immediate_stages_to_their_users() {
+    for name in ["triangle", "vertex_id"] {
+        let spirv = testdata::get_shader_fixture_spirv(name);
+        let reflection = ShaderReflection::from_sources(
+            &testdata::get_shader_fixture_reflection_data(name),
+            Some(&spirv),
+        )
+        .unwrap();
+
+        assert_eq!(
+            reflection.immediates.unwrap().stages,
+            [ShaderStage::Vertex].into(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn spirv_keeps_every_stage_that_uses_the_immediates() {
+    let json = testdata::get_shader_fixture_reflection_data("immediates");
+    let spirv = testdata::get_shader_fixture_spirv("immediates");
+
+    // the fragment stage reads the block through a function, vsUniform is the only vertex entry
+    // point using push constants. Its parameters (20 bytes) outsize the block (16).
+    let with = ShaderReflection::from_sources(&json, Some(&spirv)).unwrap();
+    let immediates = with.immediates.unwrap();
+    assert_eq!(immediates.size, 20);
+    assert_eq!(
+        immediates.stages,
+        [
+            ShaderStage::Vertex,
+            ShaderStage::Fragment,
+            ShaderStage::Compute
+        ]
+        .into()
+    );
+
+    let without = ShaderReflection::from_sources(&json, None).unwrap();
+    assert!(without.immediates.unwrap().stages.is_empty());
+}
+
+#[test]
+fn an_entry_point_with_two_immediate_blocks_is_an_error() {
+    let json = testdata::get_shader_fixture_reflection_data("two_blocks");
+    let spirv = testdata::get_shader_fixture_spirv("two_blocks");
+
+    assert!(matches!(
+        ShaderReflection::from_sources(&json, Some(&spirv)),
+        Err(ReflectionError::Unsupported(err)) if err.name == "csMain"
+    ));
+    // the json doesn't say whether the global block is used, so it can't tell
+    assert!(ShaderReflection::from_sources(&json, None).is_ok());
 }
 
 #[test]

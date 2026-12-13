@@ -31,6 +31,10 @@ pub(crate) struct SpirvInfo {
     pub entry_usage: HashMap<String, HashSet<Slot>>,
     /// Uniform buffer slots, including the implicit one for loose globals that the json omits.
     pub uniform_buffers: HashSet<Slot>,
+    /// Entry points that use push constants, with how many blocks each uses.
+    pub immediate_users: HashMap<String, usize>,
+    /// SPIR-V 1.4+, older versions only list inputs and outputs in entry point interfaces.
+    pub lists_all_globals: bool,
 }
 
 enum Ty {
@@ -65,6 +69,8 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
     let mut binding_of: HashMap<u32, u32> = HashMap::new();
     let mut types: HashMap<u32, Ty> = HashMap::new();
     let mut variables: Vec<(u32, u32, StorageClass)> = Vec::new();
+    // push constant variables have no slot, so they are kept apart
+    let mut immediates: HashSet<u32> = HashSet::new();
     // pointer and loaded value ids, mapped to their global variable
     let mut origin: HashMap<u32, u32> = HashMap::new();
     let mut sampled_images: HashMap<u32, (u32, u32)> = HashMap::new();
@@ -116,16 +122,17 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
             Op::TypePointer => {
                 types.insert(arg(1)?, Ty::Pointer(arg(3)?));
             }
-            Op::Variable => {
-                if let Some(
+            Op::Variable => match StorageClass::from_u32(arg(3)?) {
+                Some(
                     class @ (StorageClass::UniformConstant
                     | StorageClass::Uniform
                     | StorageClass::StorageBuffer),
-                ) = StorageClass::from_u32(arg(3)?)
-                {
-                    variables.push((arg(2)?, arg(1)?, class));
+                ) => variables.push((arg(2)?, arg(1)?, class)),
+                Some(StorageClass::PushConstant) => {
+                    immediates.insert(arg(2)?);
                 }
-            }
+                _ => {}
+            },
             Op::Load | Op::AccessChain | Op::InBoundsAccessChain => {
                 let source = resolve(&origin, arg(3)?);
                 origin.insert(arg(2)?, source);
@@ -167,7 +174,10 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
 
     let slot_of = |id: u32| Some((*set_of.get(&id)?, *binding_of.get(&id)?));
 
-    let mut info = SpirvInfo::default();
+    let mut info = SpirvInfo {
+        lists_all_globals: words[1] >= 0x0001_0400,
+        ..Default::default()
+    };
     for (var, pointer_ty, class) in variables {
         let Some(slot) = slot_of(var) else { continue };
 
@@ -207,6 +217,13 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
     }
 
     for (name, interface) in entries {
+        let blocks = interface
+            .iter()
+            .filter(|id| immediates.contains(id))
+            .count();
+        if blocks > 0 {
+            info.immediate_users.insert(name.clone(), blocks);
+        }
         let slots = interface.into_iter().filter_map(slot_of).collect();
         info.entry_usage.insert(name, slots);
     }
@@ -238,6 +255,28 @@ pub(crate) fn apply_spirv_metadata(
 
     for (name, entry) in &mut reflection.entry_points {
         entry.used_bindings = Some(info.entry_usage.remove(name).unwrap_or_default());
+    }
+
+    if let Some((name, _)) = info.immediate_users.iter().find(|&(_, &blocks)| blocks > 1) {
+        return Err(UnsupportedType {
+            name: name.clone(),
+            detail: "uses several push constant blocks and Vulkan allows one per entry point, \
+                     don't mix a `[[vk::push_constant]]` block with `uniform` parameters"
+                .into(),
+        });
+    }
+
+    // older versions can't tell who uses them: the stages stay empty
+    if info.lists_all_globals {
+        reflection.immediates.take_if(|immediates| {
+            immediates.stages = reflection
+                .entry_points
+                .iter()
+                .filter(|(name, _)| info.immediate_users.contains_key(*name))
+                .filter_map(|(_, entry)| entry.stage)
+                .collect();
+            immediates.stages.is_empty()
+        });
     }
 
     if reflection.has_global_uniforms {
@@ -338,6 +377,26 @@ fn map_storage_format(format: ImageFormat) -> Option<StorageFormat> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ImmediateUsageInfo;
+
+    #[test]
+    fn only_spirv_1_4_narrows_the_immediates() {
+        let mut reflection = ShaderReflection {
+            immediates: Some(ImmediateUsageInfo {
+                size: 4,
+                stages: Default::default(),
+            }),
+            ..Default::default()
+        };
+        // modules without any entry point, so nothing uses the immediates
+        let mut apply = |version| {
+            let info = scan(&[spirv::MAGIC_NUMBER, version, 0, 0, 0]).unwrap();
+            apply_spirv_metadata(&mut reflection, info).unwrap();
+            reflection.immediates.is_some()
+        };
+        assert!(apply(0x0001_0300));
+        assert!(!apply(0x0001_0400));
+    }
 
     #[test]
     fn rejects_garbage() {

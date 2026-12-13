@@ -21,7 +21,10 @@ fn push_constants_and_vertex_inputs() {
     let module = load(&testdata::get_shader_fixture_reflection_data("triangle"));
 
     assert!(module.bindings.is_empty());
-    assert_eq!(module.immediate_size, 4);
+    let immediates = module.immediates.as_ref().unwrap();
+    assert_eq!(immediates.size, 4);
+    // the json can't tell which stages use them
+    assert!(immediates.stages.is_empty());
 
     let vertex = &module.entry_points["vsMain"];
     assert_eq!(vertex.stage, Some(ShaderStage::Vertex));
@@ -49,7 +52,7 @@ fn vertex_id_is_not_a_vertex_input() {
     let module = load(&testdata::get_shader_fixture_reflection_data("vertex_id"));
 
     assert!(module.entry_points["vsMain"].vertex_inputs.is_empty());
-    assert_eq!(module.immediate_size, 4);
+    assert_eq!(module.immediates.unwrap().size, 4);
 }
 
 #[test]
@@ -89,6 +92,7 @@ fn parameter_block_gets_its_own_set_with_an_implicit_buffer() {
         BindingKind::StorageTexture { .. }
     ));
     assert_eq!(module.entry_points["csMain"].workgroup_size, [8, 8, 1]);
+    assert_eq!(module.immediates, None);
 }
 
 #[test]
