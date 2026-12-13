@@ -1,10 +1,122 @@
 <div align="center">
-    <h1><code>slang-shady</code> 🕶️</h2>
+    <h1><code>slang-shady</code> 🕶️</h1>
     <i>A rust crate to read Slang compiler reflection metadata </i>
     <br/>
     <hr>
 </div>
 
+## What is this
 
-README with instructions coming when this is usable.
+This crate (or rather two crates) aim to provide a simple to use shader reflection API for [Slang](https://shader-slang.org). It reads the reflection JSON written by `slangc`, and optionally the compiled SPIR-V, to extract binding and type information, so you no longer have to keep descriptor sets and binding numbers up to date by hand in your code.
 
+The crate output is API-neutral data that you can map to `wgpu`, Vulkan (through `ash-rs`, `vulkanalia`, or maybe your own binding, who knows) and the types are serializable so you can combine them with the compiled SPIR-V to turn them into nice shader assets with reflection info built-in
+
+## Installation
+
+```toml
+[dependencies]
+slang-shady = { git = "https://github.com/Game4all/slang-shady" }
+
+[build-dependencies]
+slang-shady-build = { git = "https://github.com/Game4all/slang-shady" }
+```
+
+## Usage
+
+### 1. (OPTIONAL) Compile your shaders in `build.rs`
+
+```rust
+use std::{env, path::PathBuf};
+
+use slang_shady_build::{SlangCompile, WGPU_SPIRV_FLAGS};
+
+fn main() {
+    println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-env-changed=SLANGC");
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+
+    let slangc = SlangCompile::new()
+        .flags(WGPU_SPIRV_FLAGS) // you can use those prebuilt flags if you use WGPU, else you'll need to look these up for now
+        .add_include("shaders/lib");
+
+    if let Err(err) = slangc.compile(
+        "shaders/fill.slang".as_ref(),
+        &out_dir.join("fill.spv"),
+        &out_dir.join("fill.json"),
+    ) {
+        // slangc's diagnostics are in the error message
+        panic!("{err}");
+    }
+}
+```
+
+### 2. Reflect them
+
+```rust
+use std::path::Path;
+
+use slang_shady::ShaderReflection;
+
+fn main() -> Result<(), slang_shady::ReflectionError> {
+    let reflection = ShaderReflection::load(
+        concat!(env!("OUT_DIR"), "/fill.json"),
+        Some(Path::new(concat!(env!("OUT_DIR"), "/fill.spv"))),
+    )?;
+
+    // sorted by (set, binding)
+    for b in &reflection.bindings {
+        println!("set {} binding {} `{}`: {:?}", b.set, b.binding, b.name, b.kind);
+    }
+
+    // look up a binding by its name in the shader
+    if let Some(shadow) = reflection.binding("params.shadow") {
+        let used = reflection.entry_points["csMain"].uses(shadow.slot());
+        println!("csMain uses params.shadow: {used:?}");
+    }
+
+    if let Some(immediates) = &reflection.immediates {
+        println!("{} bytes of push constants, used by {:?}", immediates.size, immediates.stages);
+    }
+
+    Ok(())
+}
+```
+
+If you already have the data in memory, use `ShaderReflection::from_sources`, with `get_spirv_words` to turn SPIR-V bytes into words.
+
+### Tagging bindings with attributes
+
+User attributes come through reflection, which lets you match bindings by role instead of by global name, enabling some very cool stuff:
+
+```slang
+[__AttributeUsage(_AttributeTargets.Var)]
+struct PipelineGlobalResourceAttribute { string name; };
+
+struct Params { float4 a; };
+
+[PipelineGlobalResource("params")] ConstantBuffer<Params> params;
+```
+
+```rust
+for binding in &reflection.bindings {
+    if let Some(resource) = binding.string_attribute("PipelineGlobalResource") {
+        // bind your "params" resource at binding.slot()
+    }
+}
+```
+
+With this not a single hardcoded binding set and binding in the horizon! (At the expense of spending a lil more time automating the bind group creation)
+
+## Tests
+
+```sh
+cargo test
+```
+
+The tests need `slangc`
+
+
+## License
+
+MIT (see file at repo root)
