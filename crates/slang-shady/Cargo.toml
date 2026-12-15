@@ -9,6 +9,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 spirv = { workspace = true }
 thiserror = { workspace = true }
+wgpu-types = { workspace = true, optional = true }
 
 [features]
 serde = []
+wgpu = ["dep:wgpu-types"]
+vulkan = []

@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 slang-shady = { workspace = true }
+wgpu-types = { workspace = true, optional = true }
 
 [build-dependencies]
 build-rs = { workspace = true }
@@ -14,3 +15,7 @@ slang-shady-build = { workspace = true }
 [dev-dependencies]
 slang-shady = { workspace = true, features = ["serde"] }
 serde_json = { workspace = true }
+
+[features]
+wgpu = ["slang-shady/wgpu", "dep:wgpu-types"]
+vulkan = ["slang-shady/vulkan"]

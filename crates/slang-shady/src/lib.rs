@@ -2,6 +2,7 @@
 //! Built from slangc's reflection json, and optionally from the SPIR-V too, which fills in what the
 //! json leaves out.
 
+pub mod convert;
 mod error;
 mod load;
 mod slangc_json;

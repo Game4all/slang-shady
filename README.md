@@ -108,14 +108,23 @@ for binding in &reflection.bindings {
 
 With this not a single hardcoded binding set and binding in the horizon! (At the expense of spending a lil more time automating the bind group creation)
 
+### Converting types to your graphics API
+
+The `slang-shady` crate has additional optional mutually exclusive features to enable graphics API-specific conversion traits.
+
+| Feature name | Extra notes                                                                                            |
+|--------------|--------------------------------------------------------------------------------------------------------|
+| `wgpu`       |                                                                                                        |
+| `vulkan`     | Uses integer constants which may require converting from the int flag in your vulkan binding of choice |
+
 ## Tests
 
 ```sh
-cargo test
+cargo test                # no graphics API
+./scripts/test-all.sh     # every valid feature combination (none, vulkan, wgpu)
 ```
 
 The tests need `slangc`
-
 
 ## License
 
