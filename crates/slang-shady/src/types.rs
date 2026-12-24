@@ -4,6 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
+    ops::Range,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,12 +173,15 @@ pub const GLOBALS_NAME: &str = "$Globals";
 pub struct Binding {
     /// Dotted path for resources inside a struct or a `ParameterBlock`, like `params.shadow`.
     pub name: String,
+    /// Set number for the binding.
     pub set: u32,
+    /// Binding number in the set.
     pub binding: u32,
-    /// Set for arrays of resources.
+    /// Length for a resource array.
     pub count: Option<NonZeroU32>,
+    /// Type of the binding.
     pub kind: BindingKind,
-    /// User-defined attributes on the declaration, like `[PipelineGlobalResource("params")]`.
+    /// User-defined attributes on the binding declaration.
     pub attributes: Vec<Attribute>,
 }
 
@@ -208,17 +212,83 @@ pub struct VertexInput {
     pub format: VertexFormat,
 }
 
+/// Entry point information of a shader module.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EntryPoint {
     /// `None` for stages that pipelines don't support.
     pub stage: Option<ShaderStage>,
+    /// Workgroup size for the entrypoint invocations.
     pub workgroup_size: [u32; 3],
     /// In location order.
     pub vertex_inputs: Vec<VertexInput>,
-    /// Slots the entry point uses, unlike the globals reflection lists regardless. `None` without
-    /// the SPIR-V. Needs SPIR-V 1.4+.
+    /// Binding slots the entry point uses. Requires SPIR-V source to be some.
     pub used_bindings: Option<HashSet<Slot>>,
+    /// The entry point's push constant block information.
+    pub push_constants: Option<PushConstantBlock>,
+}
+
+/// The push constants block of a shader entry point.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PushConstantBlock {
+    /// Total size in bytes of the block, rounded up to a multiple of 4.
+    pub size: u32,
+    /// User-defined attributes on the block.
+    ///
+    /// ### Note
+    /// This covers only attributes on **the block declaration itself not the parameter-level or variable-level attributes.**
+    /// Attributes on the push constant block fields are stored in the push constant field information, see ( [`Self::fields`] and [`PushConstantField::attributes`])
+    pub attributes: Vec<Attribute>,
+    /// Every field (scalars, vectors, matrices, arrays, pointers), in declaration order in the block.
+    pub fields: Vec<PushConstantField>,
+}
+
+impl PushConstantBlock {
+    /// The bytes the fields cover, from the first one's start to the last one's end, rounded out
+    /// to multiples of 4. The whole block if it lists no field.
+    pub fn used_range(&self) -> Range<u32> {
+        let start = self.fields.iter().map(|f| f.offset).min();
+        let end = self.fields.iter().map(|f| f.offset + f.size).max();
+        match start.zip(end) {
+            Some((start, end)) => start / 4 * 4..end.next_multiple_of(4),
+            None => 0..self.size,
+        }
+    }
+
+    /// A field by its path, see [`PushConstantField::name`].
+    pub fn field(&self, name: &str) -> Option<&PushConstantField> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+}
+
+/// A flattened field of a push constant block.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PushConstantField {
+    /// Dotted path from the block variable or the entry point parameter, like
+    /// `push.middle.inner.verts`.
+    pub name: String,
+    /// Bytes from the start of the block, nested offsets included.
+    pub offset: u32,
+    /// Bytes the field occupies in the block.
+    pub size: u32,
+    /// The field's own user-defined attributes.
+    pub attributes: Vec<Attribute>,
+}
+
+impl PushConstantField {
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attributes.iter().find(|a| a.name == name)
+    }
+
+    /// The first string argument of an attribute.
+    pub fn string_attribute(&self, name: &str) -> Option<&str> {
+        match self.attribute(name)?.arguments.first()? {
+            AttributeArg::String(value) => Some(value),
+            _ => None,
+        }
+    }
 }
 
 impl EntryPoint {
@@ -230,31 +300,16 @@ impl EntryPoint {
     }
 }
 
-/// The immediates (push constants) a shader uses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ImmediateUsageInfo {
-    /// Size in bytes of the declared push constant block or of an entry point's `uniform`
-    /// parameters, whichever is larger.
-    pub size: u32,
-    /// Lists all stages that use push constants, from the block or `uniform` parameters.
-    /// Empty without SPIR-V 1.4+, since the reflection metadata does not say which ones use them.
-    pub stages: HashSet<ShaderStage>,
-}
-
 /// A reflection of a shader's bindings, push constants and entry points.
 ///
 /// ### Data sources
 ///
 /// - The `slangc` reflection metadata retrieves bindings, user attributes, push constants, and entry points.
-/// - The shader's SPIR-V (if provided) enables retrieving storage texture format and access, per-entry-point usages, the loose globals buffer, and the push constant (aka immediate) stages.
+/// - The shader's SPIR-V (if provided) enables retrieving storage texture format and access, per-entry-point usages, the loose globals buffer, and which entry points use the global push constant block, hence the push constant stages and ranges.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShaderReflection {
     pub bindings: Vec<Binding>,
-    /// Information about used immediates (push constants), if any.
-    /// `None` if none are declared, or if SPIR-V 1.4+ shows that no entry point uses them.
-    pub immediates: Option<ImmediateUsageInfo>,
     /// Whether this shader contains loose uniform globals which aren't in a block.
     pub has_global_uniforms: bool,
     /// Entry points, keyed by their name.
@@ -267,5 +322,48 @@ impl ShaderReflection {
     /// A binding by its shader name, see [`Binding::name`].
     pub fn binding(&self, name: &str) -> Option<&Binding> {
         self.bindings.iter().find(|b| b.name == name)
+    }
+
+    /// Size in bytes of the biggest push constant block among the entry points that have one, 0
+    /// if there are none. This is what a pipeline layout's push constant budget has to hold.
+    pub fn max_push_constant_size(&self) -> u32 {
+        self.push_constant_blocks()
+            .map(|(_, b)| b.size)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The stages with entry points that have push constants, see [`EntryPoint::push_constants`].
+    ///
+    /// Without SPIR-V 1.4+ the metadata can't tell which entry points use the global
+    /// `[[vk::push_constant]]` block, so every entry point without `uniform` parameters counts as
+    /// using it, if the shader declares one.
+    pub fn push_constant_stages(&self) -> HashSet<ShaderStage> {
+        self.push_constant_blocks()
+            .map(|(stage, _)| stage)
+            .collect()
+    }
+
+    /// For each stage with push constants, the byte range that its entry points' fields cover,
+    /// rounded out to multiples of 4. This is the range to declare for the stage, it can be
+    /// smaller than [`ShaderReflection::max_push_constant_size`]. A block listing no field covers its
+    /// whole size. The stages are the ones of [`ShaderReflection::push_constant_stages`], with the
+    /// same caveat without SPIR-V 1.4+.
+    pub fn push_constant_ranges(&self) -> HashMap<ShaderStage, Range<u32>> {
+        let mut ranges: HashMap<ShaderStage, Range<u32>> = HashMap::new();
+        for (stage, block) in self.push_constant_blocks() {
+            let used = block.used_range();
+            ranges
+                .entry(stage)
+                .and_modify(|r| *r = r.start.min(used.start)..r.end.max(used.end))
+                .or_insert(used);
+        }
+        ranges
+    }
+
+    fn push_constant_blocks(&self) -> impl Iterator<Item = (ShaderStage, &PushConstantBlock)> {
+        self.entry_points
+            .values()
+            .filter_map(|e| Some((e.stage?, e.push_constants.as_ref()?)))
     }
 }

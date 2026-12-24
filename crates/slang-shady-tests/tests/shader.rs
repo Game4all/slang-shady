@@ -126,7 +126,7 @@ fn spirv_lists_the_slots_each_entry_point_uses() {
 }
 
 #[test]
-fn spirv_narrows_immediate_stages_to_their_users() {
+fn spirv_narrows_push_constant_stages_to_their_users() {
     for name in ["triangle", "vertex_id"] {
         let spirv = testdata::get_shader_fixture_spirv(name);
         let reflection = ShaderReflection::from_sources(
@@ -136,7 +136,7 @@ fn spirv_narrows_immediate_stages_to_their_users() {
         .unwrap();
 
         assert_eq!(
-            reflection.immediates.unwrap().stages,
+            reflection.push_constant_stages(),
             [ShaderStage::Vertex].into(),
             "{name}"
         );
@@ -144,17 +144,16 @@ fn spirv_narrows_immediate_stages_to_their_users() {
 }
 
 #[test]
-fn spirv_keeps_every_stage_that_uses_the_immediates() {
-    let json = testdata::get_shader_fixture_reflection_data("immediates");
-    let spirv = testdata::get_shader_fixture_spirv("immediates");
+fn spirv_keeps_every_stage_that_uses_the_push_constants() {
+    let json = testdata::get_shader_fixture_reflection_data("push_constants");
+    let spirv = testdata::get_shader_fixture_spirv("push_constants");
 
     // the fragment stage reads the block through a function, vsUniform is the only vertex entry
     // point using push constants. Its parameters (20 bytes) outsize the block (16).
     let with = ShaderReflection::from_sources(&json, Some(&spirv)).unwrap();
-    let immediates = with.immediates.unwrap();
-    assert_eq!(immediates.size, 20);
+    assert_eq!(with.max_push_constant_size(), 20);
     assert_eq!(
-        immediates.stages,
+        with.push_constant_stages(),
         [
             ShaderStage::Vertex,
             ShaderStage::Fragment,
@@ -163,12 +162,26 @@ fn spirv_keeps_every_stage_that_uses_the_immediates() {
         .into()
     );
 
+    // each stage declares the bytes its own entry points read
+    assert_eq!(
+        with.push_constant_ranges(),
+        [
+            (ShaderStage::Vertex, 0..20),
+            (ShaderStage::Fragment, 0..16),
+            (ShaderStage::Compute, 0..16)
+        ]
+        .into()
+    );
+
+    // without it every entry point counts as using the global block: vsMain does too
     let without = ShaderReflection::from_sources(&json, None).unwrap();
-    assert!(without.immediates.unwrap().stages.is_empty());
+    assert!(without.entry_points["vsMain"].push_constants.is_some());
+    assert!(with.entry_points["vsMain"].push_constants.is_none());
+    assert_eq!(without.push_constant_stages(), with.push_constant_stages());
 }
 
 #[test]
-fn an_entry_point_with_two_immediate_blocks_is_an_error() {
+fn an_entry_point_with_two_push_constant_blocks_is_an_error() {
     let json = testdata::get_shader_fixture_reflection_data("two_blocks");
     let spirv = testdata::get_shader_fixture_spirv("two_blocks");
 
@@ -218,4 +231,33 @@ fn load_reads_the_files_and_the_binary_is_optional() {
         ShaderReflection::load(dir.join("fill.json"), Some(&dir.join("fill.json"))),
         Err(ReflectionError::Spirv(_))
     ));
+}
+
+#[test]
+fn spirv_drops_the_global_block_from_entry_points_not_using_it() {
+    let json = testdata::get_shader_fixture_reflection_data("push_attrs");
+    let spirv = testdata::get_shader_fixture_spirv("push_attrs");
+
+    let reflection = ShaderReflection::from_sources(&json, Some(&spirv)).unwrap();
+    for name in ["csMain", "csOther"] {
+        let block = reflection.entry_points[name]
+            .push_constants
+            .as_ref()
+            .unwrap();
+        assert_eq!(block.size, 72, "{name}");
+        assert_eq!(block.fields.len(), 8, "{name}");
+    }
+    assert!(reflection.entry_points["csIdle"].push_constants.is_none());
+    assert_eq!(
+        reflection.push_constant_stages(),
+        [ShaderStage::Compute].into()
+    );
+
+    // entry points with their own parameters keep their blocks, those without any have none
+    let json = testdata::get_shader_fixture_reflection_data("distinct_uniforms");
+    let spirv = testdata::get_shader_fixture_spirv("distinct_uniforms");
+    let reflection = ShaderReflection::from_sources(&json, Some(&spirv)).unwrap();
+    assert!(reflection.entry_points["csFirst"].push_constants.is_some());
+    assert!(reflection.entry_points["csSecond"].push_constants.is_some());
+    assert!(reflection.entry_points["csNone"].push_constants.is_none());
 }

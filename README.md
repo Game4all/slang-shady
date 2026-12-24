@@ -75,8 +75,23 @@ fn main() -> Result<(), slang_shady::ReflectionError> {
         println!("csMain uses params.shadow: {used:?}");
     }
 
-    if let Some(immediates) = &reflection.immediates {
-        println!("{} bytes of push constants, used by {:?}", immediates.size, immediates.stages);
+    // what to declare in the pipeline layout: the stages with push constants and, for each, the
+    // bytes its entry points use
+    println!(
+        "{} bytes of push constants, used by {:?}",
+        reflection.max_push_constant_size(),
+        reflection.push_constant_stages()
+    );
+    for (stage, range) in reflection.push_constant_ranges() {
+        println!("{stage:?} uses bytes {range:?}");
+    }
+
+    // each entry point has its own push constant block, with the offset of every field and the
+    // user attributes on it, like tagged buffer pointers
+    for (name, entry) in &reflection.entry_points {
+        for field in entry.push_constants.iter().flat_map(|block| &block.fields) {
+            println!("{name}: {} at byte {} has {:?}", field.name, field.offset, field.attributes);
+        }
     }
 
     Ok(())

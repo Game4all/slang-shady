@@ -7,8 +7,9 @@ use serde::Deserialize;
 use crate::{
     error::UnsupportedType,
     types::{
-        Attribute, AttributeArg, Binding, BindingKind, EntryPoint, ImmediateUsageInfo, SampleType,
-        ShaderReflection, ShaderStage, StorageAccess, TextureDimension, VertexFormat, VertexInput,
+        Attribute, AttributeArg, Binding, BindingKind, EntryPoint, PushConstantBlock,
+        PushConstantField, SampleType, ShaderReflection, ShaderStage, StorageAccess,
+        TextureDimension, VertexFormat, VertexInput,
     },
 };
 
@@ -68,6 +69,8 @@ impl From<&AttributeJson> for Attribute {
 #[serde(rename_all = "camelCase", default)]
 struct TypeLayout {
     kind: String,
+    /// Attributes on a struct's declaration.
+    user_attribs: Vec<AttributeJson>,
     base_shape: Option<String>,
     access: Option<String>,
     /// Texture array. `kind == "array"` is an array of any resource.
@@ -109,7 +112,8 @@ pub(crate) fn parse(json: &str) -> Result<SlangReflection, serde_json::Error> {
 impl SlangReflection {
     pub(crate) fn flatten(&self) -> Result<ShaderReflection, UnsupportedType> {
         let mut out = ShaderReflection::default();
-        let mut immediate_size = 0;
+        // the `[[vk::push_constant]]` block, the biggest one if there are several
+        let mut global_block: Option<PushConstantBlock> = None;
 
         for param in &self.parameters {
             let Some(binding) = &param.binding else {
@@ -124,7 +128,9 @@ impl SlangReflection {
                 }
                 "pushConstantBuffer" => {
                     let size = push_constant_size(&param.ty);
-                    immediate_size = immediate_size.max(size.next_multiple_of(4));
+                    if global_block.as_ref().is_none_or(|b| b.size < size) {
+                        global_block = Some(push_constant_block(param, size));
+                    }
                 }
                 "uniform" => out.has_global_uniforms = true,
                 other => {
@@ -143,9 +149,16 @@ impl SlangReflection {
                 "compute" => Some(ShaderStage::Compute),
                 _ => None,
             };
+            let mut push_constants = None;
             if stage.is_some() {
                 let size = uniform_params_size(&entry.parameters);
-                immediate_size = immediate_size.max(size.next_multiple_of(4));
+                // Vulkan has one block per entry point: its own `uniform` parameters, or else the
+                // global block, which the json lists for every entry point whether it uses it or not
+                push_constants = if size > 0 {
+                    Some(uniform_params_block(&entry.parameters, size))
+                } else {
+                    global_block.clone()
+                };
             }
 
             let mut vertex_inputs = Vec::new();
@@ -162,15 +175,11 @@ impl SlangReflection {
                     workgroup_size: entry.thread_group_size.unwrap_or([1, 1, 1]),
                     vertex_inputs,
                     used_bindings: None,
+                    push_constants,
                 },
             );
         }
 
-        // the json lists the globals for every entry point, used or not: only the SPIR-V has stages
-        out.immediates = (immediate_size > 0).then(|| ImmediateUsageInfo {
-            size: immediate_size,
-            stages: Default::default(),
-        });
         Ok(out)
     }
 }
@@ -179,6 +188,93 @@ fn build_unsupported(name: &str, detail: impl Into<String>) -> UnsupportedType {
     UnsupportedType {
         name: name.to_owned(),
         detail: detail.into(),
+    }
+}
+
+/// The `uniform` binding of a var, which has the offset and size in the push constants.
+fn uniform_binding(var: &VarLayout) -> Option<&JsonBinding> {
+    var.binding
+        .iter()
+        .chain(&var.bindings)
+        .find(|b| b.kind == "uniform")
+}
+
+/// The attributes on the declaration of a struct type, none for other types.
+fn struct_attributes(ty: &TypeLayout) -> Vec<Attribute> {
+    if ty.kind == "struct" {
+        ty.user_attribs.iter().map(Attribute::from).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// The block of a `[[vk::push_constant]]` variable, with its offsets from the block's start.
+fn push_constant_block(param: &VarLayout, size: u32) -> PushConstantBlock {
+    let element = param.ty.element_var_layout.as_deref().map(|e| &e.ty);
+    let element = element.or(param.ty.element_type.as_deref());
+
+    let mut fields = Vec::new();
+    for field in element.map_or(&[][..], |e| &e.fields) {
+        let path = format!("{}.{}", param.name, field.name);
+        collect_fields(field, &path, 0, &mut fields);
+    }
+    PushConstantBlock {
+        size: size.next_multiple_of(4),
+        attributes: element.map_or_else(Vec::new, struct_attributes),
+        fields,
+    }
+}
+
+/// The block that an entry point's `uniform` parameters make, they have their own offsets.
+fn uniform_params_block(params: &[VarLayout], size: u32) -> PushConstantBlock {
+    let mut fields = Vec::new();
+    for param in params {
+        collect_fields(param, &param.name, 0, &mut fields);
+    }
+    let mut attributes = Vec::new();
+    for attribute in params
+        .iter()
+        .filter(|p| uniform_binding(p).is_some())
+        .flat_map(|p| struct_attributes(&p.ty))
+    {
+        // parameters of the same struct type repeat its attributes
+        if !attributes.contains(&attribute) {
+            attributes.push(attribute);
+        }
+    }
+    PushConstantBlock {
+        size: size.next_multiple_of(4),
+        attributes,
+        fields,
+    }
+}
+
+/// Adds the leaves of `var` to `out`, whose `uniform` offset is relative to `parent_offset`. A
+/// leaf only has its own attributes, not the ones of the structs holding it. Resources, which the
+/// push constants don't hold, are skipped.
+fn collect_fields(
+    var: &VarLayout,
+    path: &str,
+    parent_offset: u32,
+    out: &mut Vec<PushConstantField>,
+) {
+    let Some(binding) = uniform_binding(var) else {
+        return;
+    };
+    let offset = parent_offset + binding.offset;
+
+    if var.ty.kind == "struct" {
+        for field in &var.ty.fields {
+            let field_path = format!("{path}.{}", field.name);
+            collect_fields(field, &field_path, offset, out);
+        }
+    } else {
+        out.push(PushConstantField {
+            name: path.to_owned(),
+            offset,
+            size: binding.size,
+            attributes: var.user_attribs.iter().map(Attribute::from).collect(),
+        });
     }
 }
 
@@ -582,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn uniform_entry_point_parameters_are_immediates() {
+    fn uniform_entry_point_parameters_are_push_constants() {
         let module = load(
             r#"{ "entryPoints": [
                 { "name": "cs", "stage": "compute", "parameters": [
@@ -595,13 +691,362 @@ mod tests {
                       "type": { "kind": "scalar", "scalarType": "float32" } } ] }
             ] }"#,
         );
+        assert_eq!(module.max_push_constant_size(), 24);
         assert_eq!(
-            module.immediates,
-            Some(ImmediateUsageInfo {
-                size: 24,
-                stages: Default::default()
-            })
+            module.entry_points["cs"]
+                .push_constants
+                .as_ref()
+                .unwrap()
+                .size,
+            24
         );
+        assert!(module.entry_points["vs"].push_constants.is_none());
+        // 4 bytes at 0, then 6 at 16, rounded out to 4
+        assert_eq!(module.push_constant_ranges()[&ShaderStage::Compute], 0..24);
+    }
+
+    fn attr(name: &str) -> String {
+        format!(r#"{{ "name": "Needs", "arguments": ["{name}"] }}"#)
+    }
+
+    /// A leaf field of a struct, `attrs` are names for [`attr`].
+    fn leaf(name: &str, offset: u32, size: u32, attrs: &[&str]) -> String {
+        let attrs: Vec<_> = attrs.iter().map(|a| attr(a)).collect();
+        format!(
+            r#"{{ "name": "{name}", "userAttribs": [{}], "type": {{ "kind": "scalar" }},
+                  "binding": {{ "kind": "uniform", "offset": {offset}, "size": {size} }} }}"#,
+            attrs.join(",")
+        )
+    }
+
+    /// A struct-typed field.
+    fn nested(name: &str, offset: u32, size: u32, attrs: &[&str], fields: &[String]) -> String {
+        let attrs: Vec<_> = attrs.iter().map(|a| attr(a)).collect();
+        format!(
+            r#"{{ "name": "{name}", "userAttribs": [{}],
+                  "type": {{ "kind": "struct", "fields": [{}] }},
+                  "binding": {{ "kind": "uniform", "offset": {offset}, "size": {size} }} }}"#,
+            attrs.join(","),
+            fields.join(",")
+        )
+    }
+
+    /// A `[[vk::push_constant]]` variable, which lists its struct twice. `attrs` are on the
+    /// struct's declaration, `var_attrs` on the variable.
+    fn push_param(
+        name: &str,
+        var_attrs: &[&str],
+        attrs: &[&str],
+        size: u32,
+        fields: &[String],
+    ) -> String {
+        let var_attrs: Vec<_> = var_attrs.iter().map(|a| attr(a)).collect();
+        let attrs: Vec<_> = attrs.iter().map(|a| attr(a)).collect();
+        let fields = fields.join(",");
+        let attrs = attrs.join(",");
+        format!(
+            r#"{{ "name": "{name}", "userAttribs": [{}], "binding": {{ "kind": "pushConstantBuffer" }},
+                  "type": {{ "kind": "constantBuffer",
+                    "elementType": {{ "kind": "struct", "userAttribs": [{attrs}], "fields": [{fields}] }},
+                    "elementVarLayout": {{
+                      "binding": {{ "kind": "uniform", "offset": 0, "size": {size} }},
+                      "type": {{ "kind": "struct", "userAttribs": [{attrs}], "fields": [{fields}] }} }} }} }}"#,
+            var_attrs.join(",")
+        )
+    }
+
+    fn entry(name: &str, params: &[String]) -> String {
+        format!(
+            r#"{{ "name": "{name}", "stage": "compute", "parameters": [{}] }}"#,
+            params.join(",")
+        )
+    }
+
+    /// An entry point's `uniform` parameter that is a struct, whose declaration has `attrs`.
+    fn uniform_param(
+        name: &str,
+        offset: u32,
+        size: u32,
+        attrs: &[&str],
+        fields: &[String],
+    ) -> String {
+        let attrs: Vec<_> = attrs.iter().map(|a| attr(a)).collect();
+        format!(
+            r#"{{ "name": "{name}",
+                  "type": {{ "kind": "struct", "userAttribs": [{}], "fields": [{}] }},
+                  "binding": {{ "kind": "uniform", "offset": {offset}, "size": {size} }} }}"#,
+            attrs.join(","),
+            fields.join(",")
+        )
+    }
+
+    /// `(path, offset, size, attributes)` of the entry point's fields.
+    fn fields(module: &ShaderReflection, entry: &str) -> Vec<(String, u32, u32, Vec<String>)> {
+        let block = module.entry_points[entry].push_constants.as_ref().unwrap();
+        block
+            .fields
+            .iter()
+            .map(|f| {
+                let attrs = f
+                    .attributes
+                    .iter()
+                    .map(|a| match &a.arguments[..] {
+                        [AttributeArg::String(name)] => name.clone(),
+                        other => panic!("unexpected arguments {other:?}"),
+                    })
+                    .collect();
+                (f.name.clone(), f.offset, f.size, attrs)
+            })
+            .collect()
+    }
+
+    /// The string argument of each attribute, for [`attr`] ones.
+    fn attribute_arguments(attributes: &[Attribute]) -> Vec<String> {
+        attributes
+            .iter()
+            .map(|a| match &a.arguments[..] {
+                [AttributeArg::String(name)] => name.clone(),
+                other => panic!("unexpected arguments {other:?}"),
+            })
+            .collect()
+    }
+
+    fn field(
+        name: &str,
+        offset: u32,
+        size: u32,
+        attrs: &[&str],
+    ) -> (String, u32, u32, Vec<String>) {
+        (
+            name.to_owned(),
+            offset,
+            size,
+            attrs.iter().map(|a| a.to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn push_constant_fields_have_absolute_offsets_and_attributes() {
+        let inner = nested(
+            "inner",
+            8,
+            16,
+            &[],
+            &[
+                leaf("verts", 0, 8, &["inner.verts"]),
+                leaf("scale", 8, 4, &[]),
+            ],
+        );
+        let middle = nested(
+            "middle",
+            8,
+            32,
+            &[],
+            &[leaf("indices", 0, 8, &["middle.indices"]), inner],
+        );
+        // the variable's own attributes don't count, the struct's do
+        let push = push_param(
+            "push",
+            &["on-variable"],
+            &["block"],
+            56,
+            &[
+                leaf("tint", 0, 8, &["push.tint"]),
+                middle,
+                leaf("untagged", 40, 4, &[]),
+                leaf("tail", 48, 8, &["push.tail"]),
+            ],
+        );
+        let module = load(&format!(
+            r#"{{ "parameters": [{push}], "entryPoints": [{}, {}] }}"#,
+            entry("one", &[]),
+            entry("two", &[])
+        ));
+
+        let expected = [
+            field("push.tint", 0, 8, &["push.tint"]),
+            field("push.middle.indices", 8, 8, &["middle.indices"]),
+            field("push.middle.inner.verts", 16, 8, &["inner.verts"]),
+            field("push.middle.inner.scale", 24, 4, &[]),
+            field("push.untagged", 40, 4, &[]),
+            field("push.tail", 48, 8, &["push.tail"]),
+        ];
+        // without the SPIR-V every entry point gets the global block
+        for name in ["one", "two"] {
+            assert_eq!(fields(&module, name), expected, "{name}");
+            let block = module.entry_points[name].push_constants.as_ref().unwrap();
+            assert_eq!(block.size, 56);
+            assert_eq!(attribute_arguments(&block.attributes), ["block"]);
+        }
+        assert_eq!(module.max_push_constant_size(), 56);
+    }
+
+    #[test]
+    fn attributes_of_a_struct_field_stay_on_that_field() {
+        let inner = nested(
+            "inner",
+            0,
+            12,
+            &["inner"],
+            &[leaf("a", 0, 8, &["a"]), leaf("b", 8, 4, &[])],
+        );
+        let outer = nested("outer", 0, 12, &["outer"], &[inner]);
+        let module = load(&format!(
+            r#"{{ "parameters": [{}], "entryPoints": [{}] }}"#,
+            push_param("push", &[], &[], 12, &[outer]),
+            entry("cs", &[])
+        ));
+        assert_eq!(
+            fields(&module, "cs"),
+            [
+                field("push.outer.inner.a", 0, 8, &["a"]),
+                field("push.outer.inner.b", 8, 4, &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn uniform_parameters_are_the_entry_points_own_block() {
+        let args = uniform_param(
+            "args",
+            0,
+            40,
+            &["Args"],
+            &[
+                leaf("tint", 0, 8, &["args.tint"]),
+                nested(
+                    "middle",
+                    8,
+                    24,
+                    &[],
+                    &[
+                        leaf("indices", 0, 8, &["middle.indices"]),
+                        nested(
+                            "inner",
+                            8,
+                            16,
+                            &[],
+                            &[leaf("verts", 0, 8, &["inner.verts"])],
+                        ),
+                    ],
+                ),
+                leaf("tail", 32, 8, &["args.tail"]),
+            ],
+        );
+        let count = leaf("count", 40, 4, &["count"]);
+        let other = uniform_param(
+            "other",
+            0,
+            8,
+            &["Other"],
+            &[leaf("ptr", 0, 8, &["other.ptr"])],
+        );
+        let module = load(&format!(
+            r#"{{ "entryPoints": [{}, {}, {}] }}"#,
+            entry("one", &[args.clone(), count.clone()]),
+            entry("two", &[other]),
+            entry("same_as_one", &[args, count]),
+        ));
+
+        let one = [
+            field("args.tint", 0, 8, &["args.tint"]),
+            field("args.middle.indices", 8, 8, &["middle.indices"]),
+            field("args.middle.inner.verts", 16, 8, &["inner.verts"]),
+            field("args.tail", 32, 8, &["args.tail"]),
+            field("count", 40, 4, &["count"]),
+        ];
+        assert_eq!(fields(&module, "one"), one);
+        assert_eq!(fields(&module, "same_as_one"), one);
+        assert_eq!(
+            fields(&module, "two"),
+            [field("other.ptr", 0, 8, &["other.ptr"])]
+        );
+        let block = |name: &str| module.entry_points[name].push_constants.as_ref().unwrap();
+        assert_eq!((block("one").size, block("two").size), (44, 8));
+        // the struct declarations' attributes, not the fields' ones
+        assert_eq!(attribute_arguments(&block("one").attributes), ["Args"]);
+        assert_eq!(
+            attribute_arguments(&block("same_as_one").attributes),
+            ["Args"]
+        );
+        assert_eq!(attribute_arguments(&block("two").attributes), ["Other"]);
+        assert_eq!(module.max_push_constant_size(), 44);
+    }
+
+    #[test]
+    fn several_uniform_parameters_list_their_struct_attributes_once() {
+        let param = |name, offset, attrs: &[&str]| {
+            uniform_param(name, offset, 4, attrs, &[leaf("x", 0, 4, &["field"])])
+        };
+        let module = load(&format!(
+            r#"{{ "entryPoints": [{}] }}"#,
+            entry(
+                "cs",
+                &[
+                    param("a", 0, &["A", "shared"]),
+                    param("b", 4, &["shared", "B"]),
+                    // scalars have no declaration
+                    leaf("count", 8, 4, &["count"]),
+                ]
+            )
+        ));
+        let block = module.entry_points["cs"].push_constants.as_ref().unwrap();
+        assert_eq!(attribute_arguments(&block.attributes), ["A", "shared", "B"]);
+        assert_eq!(block.fields.len(), 3);
+    }
+
+    #[test]
+    fn entry_points_pick_between_the_global_block_and_their_own_parameters() {
+        let module = load(&format!(
+            r#"{{ "parameters": [{}], "entryPoints": [{}, {}] }}"#,
+            push_param("push", &[], &[], 8, &[leaf("global", 0, 8, &["global"])]),
+            entry("uses_global", &[]),
+            entry(
+                "has_own",
+                &[uniform_param("p", 0, 4, &[], &[leaf("x", 0, 4, &["own"])])]
+            ),
+        ));
+        assert_eq!(
+            fields(&module, "uses_global"),
+            [field("push.global", 0, 8, &["global"])]
+        );
+        assert_eq!(fields(&module, "has_own"), [field("p.x", 0, 4, &["own"])]);
+    }
+
+    #[test]
+    fn resources_are_not_push_constant_fields() {
+        let module = load(&format!(
+            r#"{{ "parameters": [
+                {{ "name": "tex", "userAttribs": [{}], "binding": {{ "kind": "descriptorTableSlot", "index": 0 }},
+                   "type": {{ "kind": "samplerState" }} }} ],
+                "entryPoints": [{}] }}"#,
+            attr("resource"),
+            entry(
+                "cs",
+                &[
+                    // a struct mixing data and a resource
+                    r#"{ "name": "mixed",
+                         "bindings": [ { "kind": "descriptorTableSlot", "index": 1 },
+                                       { "kind": "uniform", "offset": 0, "size": 4 } ],
+                         "type": { "kind": "struct", "fields": [
+                           { "name": "tex", "type": { "kind": "samplerState" },
+                             "binding": { "kind": "descriptorTableSlot", "index": 0 } },
+                           { "name": "n", "type": { "kind": "scalar" },
+                             "binding": { "kind": "uniform", "offset": 0, "size": 4 } } ] } }"#
+                        .to_owned()
+                ]
+            )
+        ));
+        assert_eq!(fields(&module, "cs"), [field("mixed.n", 0, 4, &[])]);
+    }
+
+    #[test]
+    fn no_push_constants_means_no_blocks() {
+        let module = load(&format!(r#"{{ "entryPoints": [{}] }}"#, entry("cs", &[])));
+        assert!(module.entry_points["cs"].push_constants.is_none());
+        assert_eq!(module.max_push_constant_size(), 0);
+        assert!(module.push_constant_stages().is_empty());
+        assert!(module.push_constant_ranges().is_empty());
     }
 
     #[test]

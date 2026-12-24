@@ -23,7 +23,6 @@ fn reflection_round_trips_through_json() {
         );
         assert_eq!(a.attributes, b.attributes);
     }
-    assert_eq!(restored.immediates, original.immediates);
     assert_eq!(restored.has_global_uniforms, original.has_global_uniforms);
     assert_eq!(restored.spirv_scanned, original.spirv_scanned);
     assert_eq!(restored.entry_points.len(), original.entry_points.len());
@@ -35,17 +34,48 @@ fn reflection_round_trips_through_json() {
 }
 
 #[test]
-fn immediates_round_trip_through_json() {
+fn push_constants_round_trip_through_json() {
     let spirv = testdata::get_shader_fixture_spirv("triangle");
     let original = ShaderReflection::from_sources(
         &testdata::get_shader_fixture_reflection_data("triangle"),
         Some(&spirv),
     )
     .unwrap();
-    assert!(original.immediates.is_some());
+    assert!(original.max_push_constant_size() > 0);
 
     let json = serde_json::to_string(&original).unwrap();
     let restored: ShaderReflection = serde_json::from_str(&json).unwrap();
 
-    assert_eq!(restored.immediates, original.immediates);
+    assert_eq!(
+        restored.max_push_constant_size(),
+        original.max_push_constant_size()
+    );
+    assert_eq!(
+        restored.push_constant_ranges(),
+        original.push_constant_ranges()
+    );
+}
+
+#[test]
+fn entry_point_push_constants_round_trip_through_json() {
+    let original = ShaderReflection::from_sources(
+        &testdata::get_shader_fixture_reflection_data("push_attrs"),
+        None,
+    )
+    .unwrap();
+    let block = original.entry_points["csMain"]
+        .push_constants
+        .as_ref()
+        .unwrap();
+    assert!(block.fields.iter().any(|f| !f.attributes.is_empty()));
+
+    let json = serde_json::to_string(&original).unwrap();
+    let restored: ShaderReflection = serde_json::from_str(&json).unwrap();
+
+    for (name, entry) in &original.entry_points {
+        assert_eq!(
+            restored.entry_points[name].push_constants, entry.push_constants,
+            "{name}"
+        );
+    }
 }
