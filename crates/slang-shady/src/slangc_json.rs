@@ -1,6 +1,6 @@
 //! This module implements DTOs to parse the reflection metadata JSON that `slangc` produces.
 
-use std::num::NonZeroU32;
+use std::{collections::HashSet, num::NonZeroU32};
 
 use serde::Deserialize;
 
@@ -174,7 +174,8 @@ impl SlangReflection {
                     stage,
                     workgroup_size: entry.thread_group_size.unwrap_or([1, 1, 1]),
                     vertex_inputs,
-                    used_bindings: None,
+                    // this is filled by SPIR-V reflection
+                    used_bindings: HashSet::new(),
                     push_constants,
                 },
             );
@@ -871,7 +872,7 @@ mod tests {
             field("push.untagged", 40, 4, &[]),
             field("push.tail", 48, 8, &["push.tail"]),
         ];
-        // without the SPIR-V every entry point gets the global block
+        // the json alone gives every entry point the global block
         for name in ["one", "two"] {
             assert_eq!(fields(&module, name), expected, "{name}");
             let block = module.entry_points[name].push_constants.as_ref().unwrap();

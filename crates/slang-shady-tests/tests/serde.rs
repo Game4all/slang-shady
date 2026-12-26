@@ -5,12 +5,7 @@ use slang_shady_tests as testdata;
 
 #[test]
 fn reflection_round_trips_through_json() {
-    let spirv = testdata::get_shader_fixture_spirv("fill");
-    let original = ShaderReflection::from_sources(
-        &testdata::get_shader_fixture_reflection_data("fill"),
-        Some(&spirv),
-    )
-    .unwrap();
+    let original = testdata::reflect_shader_fixture("fill");
 
     let json = serde_json::to_string(&original).unwrap();
     let restored: ShaderReflection = serde_json::from_str(&json).unwrap();
@@ -24,7 +19,6 @@ fn reflection_round_trips_through_json() {
         assert_eq!(a.attributes, b.attributes);
     }
     assert_eq!(restored.has_global_uniforms, original.has_global_uniforms);
-    assert_eq!(restored.spirv_scanned, original.spirv_scanned);
     assert_eq!(restored.entry_points.len(), original.entry_points.len());
     for (name, a) in &original.entry_points {
         let b = &restored.entry_points[name];
@@ -35,12 +29,7 @@ fn reflection_round_trips_through_json() {
 
 #[test]
 fn push_constants_round_trip_through_json() {
-    let spirv = testdata::get_shader_fixture_spirv("triangle");
-    let original = ShaderReflection::from_sources(
-        &testdata::get_shader_fixture_reflection_data("triangle"),
-        Some(&spirv),
-    )
-    .unwrap();
+    let original = testdata::reflect_shader_fixture("triangle");
     assert!(original.max_push_constant_size() > 0);
 
     let json = serde_json::to_string(&original).unwrap();
@@ -58,11 +47,7 @@ fn push_constants_round_trip_through_json() {
 
 #[test]
 fn entry_point_push_constants_round_trip_through_json() {
-    let original = ShaderReflection::from_sources(
-        &testdata::get_shader_fixture_reflection_data("push_attrs"),
-        None,
-    )
-    .unwrap();
+    let original = testdata::reflect_shader_fixture("push_attrs");
     let block = original.entry_points["csMain"]
         .push_constants
         .as_ref()

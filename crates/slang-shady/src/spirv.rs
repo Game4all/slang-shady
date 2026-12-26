@@ -6,12 +6,15 @@ use std::collections::{HashMap, HashSet};
 use spirv::{Decoration, ImageFormat, Op, StorageClass};
 
 use crate::{
-    error::{SpirvError, UnsupportedType},
+    error::{ReflectionError, SpirvError, UnsupportedType},
     types::{
         Binding, BindingKind, GLOBALS_NAME, SampleType, ShaderReflection, Slot, StorageAccess,
         StorageFormat,
     },
 };
+
+/// Minimum SPIR-V required = 1.4
+const MIN_VERSION: u32 = 0x0001_0400;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct SpirvBinding {
@@ -27,14 +30,12 @@ pub(crate) struct SpirvBinding {
 #[derive(Debug, Default)]
 pub(crate) struct SpirvInfo {
     pub bindings: HashMap<Slot, SpirvBinding>,
-    /// Slots each entry point uses. Needs SPIR-V 1.4+, where interfaces list every global used.
+    /// Slots each entry point uses.
     pub entry_usage: HashMap<String, HashSet<Slot>>,
     /// Uniform buffer slots, including the implicit one for loose globals that the json omits.
     pub uniform_buffers: HashSet<Slot>,
     /// Entry points that use push constants, with how many blocks each uses.
     pub push_constant_users: HashMap<String, usize>,
-    /// SPIR-V 1.4+, older versions only list inputs and outputs in entry point interfaces.
-    pub lists_all_globals: bool,
 }
 
 enum Ty {
@@ -64,6 +65,15 @@ pub fn get_spirv_words(bytes: &[u8]) -> Result<Vec<u32>, SpirvError> {
 pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
     if words.len() < 5 || words[0] != spirv::MAGIC_NUMBER {
         return Err(SpirvError::MissingMagic);
+    }
+    // older versions only list inputs and outputs in entry point interfaces, so the bindings and
+    // push constants an entry point uses would be unknown
+    let version = words[1];
+    if version < MIN_VERSION {
+        return Err(SpirvError::UnsupportedVersion {
+            major: (version >> 16) as u8,
+            minor: (version >> 8) as u8,
+        });
     }
 
     let mut set_of: HashMap<u32, u32> = HashMap::new();
@@ -184,10 +194,7 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
 
     let slot_of = |id: u32| Some((*set_of.get(&id)?, *binding_of.get(&id)?));
 
-    let mut info = SpirvInfo {
-        lists_all_globals: words[1] >= 0x0001_0400,
-        ..Default::default()
-    };
+    let mut info = SpirvInfo::default();
     for (var, pointer_ty, class) in variables {
         let Some(slot) = slot_of(var) else { continue };
 
@@ -245,7 +252,7 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
 pub(crate) fn apply_spirv_metadata(
     reflection: &mut ShaderReflection,
     mut info: SpirvInfo,
-) -> Result<(), UnsupportedType> {
+) -> Result<(), ReflectionError> {
     for binding in &mut reflection.bindings {
         let Some(found) = info.bindings.get(&binding.slot()) else {
             continue;
@@ -267,7 +274,10 @@ pub(crate) fn apply_spirv_metadata(
     }
 
     for (name, entry) in &mut reflection.entry_points {
-        entry.used_bindings = Some(info.entry_usage.remove(name).unwrap_or_default());
+        entry.used_bindings = info
+            .entry_usage
+            .remove(name)
+            .ok_or_else(|| ReflectionError::EntryPointMismatch { name: name.clone() })?;
     }
 
     if let Some((name, _)) = info
@@ -280,15 +290,13 @@ pub(crate) fn apply_spirv_metadata(
             detail: "uses several push constant blocks and Vulkan allows one per entry point, \
                      don't mix a `[[vk::push_constant]]` block with `uniform` parameters"
                 .into(),
-        });
+        }
+        .into());
     }
 
-    // older versions can't tell who uses a block: every entry point keeps what the json gave it
-    if info.lists_all_globals {
-        for (name, entry) in &mut reflection.entry_points {
-            if !info.push_constant_users.contains_key(name) {
-                entry.push_constants = None;
-            }
+    for (name, entry) in &mut reflection.entry_points {
+        if !info.push_constant_users.contains_key(name) {
+            entry.push_constants = None;
         }
     }
 
@@ -308,7 +316,8 @@ pub(crate) fn apply_spirv_metadata(
                     detail: "can't tell which uniform buffer holds the loose globals, \
                              wrap them in a ConstantBuffer or a ParameterBlock"
                         .into(),
-                });
+                }
+                .into());
             }
 
             reflection.bindings.push(Binding {
@@ -322,7 +331,6 @@ pub(crate) fn apply_spirv_metadata(
         }
     }
 
-    reflection.spirv_scanned = true;
     Ok(())
 }
 
@@ -390,31 +398,34 @@ fn map_storage_format(format: ImageFormat) -> Option<StorageFormat> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{EntryPoint, PushConstantBlock, ShaderStage};
+    use crate::types::EntryPoint;
 
     #[test]
-    fn only_spirv_1_4_narrows_the_push_constants() {
+    fn rejects_spirv_older_than_1_4() {
+        assert!(matches!(
+            scan(&[spirv::MAGIC_NUMBER, 0x0001_0300, 0, 0, 0]),
+            Err(SpirvError::UnsupportedVersion { major: 1, minor: 3 })
+        ));
+        assert!(scan(&[spirv::MAGIC_NUMBER, MIN_VERSION, 0, 0, 0]).is_ok());
+    }
+
+    #[test]
+    fn an_entry_point_missing_from_the_spirv_is_an_error() {
         let entry = EntryPoint {
-            stage: Some(ShaderStage::Compute),
+            stage: None,
             workgroup_size: [1, 1, 1],
             vertex_inputs: Vec::new(),
-            used_bindings: None,
-            push_constants: Some(PushConstantBlock {
-                size: 4,
-                attributes: Vec::new(),
-                fields: Vec::new(),
-            }),
+            used_bindings: HashSet::new(),
+            push_constants: None,
         };
         let mut reflection = ShaderReflection::default();
-        reflection.entry_points.insert("main".into(), entry);
-        // modules without any entry point, so nothing uses the push constants
-        let mut apply = |version| {
-            let info = scan(&[spirv::MAGIC_NUMBER, version, 0, 0, 0]).unwrap();
-            apply_spirv_metadata(&mut reflection, info).unwrap();
-            reflection.entry_points["main"].push_constants.is_some()
-        };
-        assert!(apply(0x0001_0300));
-        assert!(!apply(0x0001_0400));
+        reflection.entry_points.insert("csMain".into(), entry);
+        // a module without any entry point
+        let info = scan(&[spirv::MAGIC_NUMBER, MIN_VERSION, 0, 0, 0]).unwrap();
+        assert!(matches!(
+            apply_spirv_metadata(&mut reflection, info),
+            Err(ReflectionError::EntryPointMismatch { name }) if name == "csMain"
+        ));
     }
 
     #[test]
@@ -430,7 +441,7 @@ mod tests {
         ));
         // an instruction that claims to be longer than the module
         assert!(matches!(
-            scan(&[spirv::MAGIC_NUMBER, 0, 0, 0, 0, 5 << 16]),
+            scan(&[spirv::MAGIC_NUMBER, MIN_VERSION, 0, 0, 0, 5 << 16]),
             Err(SpirvError::MalformedInstruction { at: 5 })
         ));
     }

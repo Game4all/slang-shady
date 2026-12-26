@@ -101,19 +101,13 @@ mod wgpu {
     use slang_shady::{
         ShaderReflection,
         convert::{ToFormat, ToStageFlags, TryToBindingType, WgpuConversionError, layout_entry},
-        types::{Binding, BindingKind, ShaderStage, StorageFormat, VertexFormat},
+        types::{
+            Binding, BindingKind, ShaderStage, StorageAccess, StorageFormat, TextureDimension,
+            VertexFormat,
+        },
     };
-    use slang_shady_tests as testdata;
+    use slang_shady_tests::reflect_shader_fixture as reflect;
     use wgpu_types as w;
-
-    fn reflect(name: &str, with_spirv: bool) -> ShaderReflection {
-        let spirv = testdata::get_shader_fixture_spirv(name);
-        ShaderReflection::from_sources(
-            &testdata::get_shader_fixture_reflection_data(name),
-            with_spirv.then_some(spirv.as_slice()),
-        )
-        .unwrap()
-    }
 
     fn entry(
         reflection: &ShaderReflection,
@@ -124,7 +118,7 @@ mod wgpu {
 
     #[test]
     fn layout_entries_of_the_fill_shader() {
-        let reflection = reflect("fill", true);
+        let reflection = reflect("fill");
 
         let shadow = entry(&reflection, "params.shadow").unwrap();
         assert_eq!(shadow.visibility, w::ShaderStages::COMPUTE);
@@ -172,13 +166,24 @@ mod wgpu {
 
     #[test]
     fn what_wgpu_cant_express_is_an_error() {
-        // no SPIR-V, no storage texture format
+        let unformatted = Binding {
+            name: "target".into(),
+            set: 0,
+            binding: 0,
+            count: None,
+            kind: BindingKind::StorageTexture {
+                dimension: TextureDimension::D2,
+                format: None,
+                access: StorageAccess::ReadWrite,
+            },
+            attributes: vec![],
+        };
         assert_eq!(
-            entry(&reflect("fill", false), "target"),
+            layout_entry(&unformatted, w::ShaderStages::COMPUTE),
             Err(WgpuConversionError::UnknownStorageFormat)
         );
 
-        let combined = reflect("combined", true);
+        let combined = reflect("combined");
         let error = combined
             .bindings
             .iter()

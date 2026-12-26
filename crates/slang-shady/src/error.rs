@@ -13,11 +13,16 @@ pub enum ReflectionError {
     Spirv(#[from] SpirvError),
     #[error(transparent)]
     Unsupported(#[from] UnsupportedType),
+    #[error(
+        "Slang shader entry point `{name}` isn't in the SPIR-V, make sure it is compiled with `-fvk-use-entrypoint-name` and \
+         check that the SPIR-V files comes from the same shader source"
+    )]
+    EntryPointMismatch { name: String },
 }
 
 /// Reflection describes something with no binding or vertex attribute form.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("`{name}` isn't supported: {detail}")]
+#[error("Type `{name}` isn't supported: {detail}")]
 pub struct UnsupportedType {
     /// Parameter name, dotted inside structs and parameter blocks.
     pub name: String,
@@ -31,6 +36,8 @@ pub enum SpirvError {
     Misaligned,
     #[error("missing the SPIR-V magic number")]
     MissingMagic,
+    #[error("SPIR-V version {major}.{minor} is older than 1.4")]
+    UnsupportedVersion { major: u8, minor: u8 },
     #[error("malformed instruction at word {at}")]
     MalformedInstruction { at: usize },
     #[error("truncated {op:?} instruction")]

@@ -1,14 +1,11 @@
-//! What the reflection json alone says about the testdata shaders.
+//! What the reflection says about the testdata shaders: bindings, attributes, push constants and
+//! vertex inputs.
 
 use slang_shady::{
     Binding, PushConstantBlock, ShaderReflection,
     types::{BindingKind, SampleType, ShaderStage, TextureDimension, VertexFormat},
 };
 use slang_shady_tests as testdata;
-
-fn load(json: &str) -> ShaderReflection {
-    ShaderReflection::from_sources(json, None).unwrap()
-}
 
 fn binding<'a>(module: &'a ShaderReflection, name: &str) -> &'a Binding {
     module
@@ -18,15 +15,12 @@ fn binding<'a>(module: &'a ShaderReflection, name: &str) -> &'a Binding {
 
 #[test]
 fn push_constants_and_vertex_inputs() {
-    let module = load(&testdata::get_shader_fixture_reflection_data("triangle"));
+    let module = testdata::reflect_shader_fixture("triangle");
 
     assert!(module.bindings.is_empty());
     assert_eq!(module.max_push_constant_size(), 4);
-    // the json can't tell which stages use the global block: both do
-    assert_eq!(
-        module.push_constant_stages(),
-        [ShaderStage::Vertex, ShaderStage::Fragment].into()
-    );
+    // only the vertex stage uses the block
+    assert_eq!(module.push_constant_stages(), [ShaderStage::Vertex].into());
 
     let vertex = &module.entry_points["vsMain"];
     assert_eq!(vertex.stage, Some(ShaderStage::Vertex));
@@ -51,7 +45,7 @@ fn push_constants_and_vertex_inputs() {
 #[test]
 fn vertex_id_is_not_a_vertex_input() {
     // the vertices come from constants in the shader and SV_VulkanVertexID
-    let module = load(&testdata::get_shader_fixture_reflection_data("vertex_id"));
+    let module = testdata::reflect_shader_fixture("vertex_id");
 
     assert!(module.entry_points["vsMain"].vertex_inputs.is_empty());
     assert_eq!(module.max_push_constant_size(), 4);
@@ -59,7 +53,7 @@ fn vertex_id_is_not_a_vertex_input() {
 
 #[test]
 fn parameter_block_gets_its_own_set_with_an_implicit_buffer() {
-    let module = load(&testdata::get_shader_fixture_reflection_data("fill"));
+    let module = testdata::reflect_shader_fixture("fill");
 
     let slots: Vec<_> = module
         .bindings
@@ -81,7 +75,7 @@ fn parameter_block_gets_its_own_set_with_an_implicit_buffer() {
     assert!(matches!(
         binding(&module, "params.shadow").kind,
         BindingKind::Texture {
-            sample_type: SampleType::Float { .. },
+            sample_type: SampleType::Depth,
             ..
         }
     ));
@@ -99,33 +93,30 @@ fn parameter_block_gets_its_own_set_with_an_implicit_buffer() {
 
 #[test]
 fn combined_image_samplers() {
-    let module = load(&testdata::get_shader_fixture_reflection_data("combined"));
+    let module = testdata::reflect_shader_fixture("combined");
 
-    let combined = |dimension| BindingKind::CombinedImageSampler {
-        dimension,
-        sample_type: SampleType::Float { filterable: true },
-        multisampled: false,
-    };
-    for (name, slot, dimension) in [
-        ("material.albedo", (0, 1), TextureDimension::D2),
-        ("color", (1, 0), TextureDimension::D2),
-        ("many", (1, 1), TextureDimension::D2),
-        ("sky", (1, 2), TextureDimension::Cube),
-        ("shadow", (1, 3), TextureDimension::D2),
+    let float = SampleType::Float { filterable: true };
+    for (name, slot, dimension, sample_type) in [
+        ("material.albedo", (0, 1), TextureDimension::D2, float),
+        ("color", (1, 0), TextureDimension::D2, float),
+        ("many", (1, 1), TextureDimension::D2, float),
+        ("sky", (1, 2), TextureDimension::Cube, float),
+        ("shadow", (1, 3), TextureDimension::D2, SampleType::Depth),
     ] {
         let found = binding(&module, name);
-        assert_eq!(
-            (found.slot(), found.kind),
-            (slot, combined(dimension)),
-            "{name}"
-        );
+        let expected = BindingKind::CombinedImageSampler {
+            dimension,
+            sample_type,
+            multisampled: false,
+        };
+        assert_eq!((found.slot(), found.kind), (slot, expected), "{name}");
     }
     assert_eq!(binding(&module, "many").count.map(|c| c.get()), Some(3));
 }
 
 #[test]
 fn loose_globals_and_structs_of_resources() {
-    let module = load(&testdata::get_shader_fixture_reflection_data("globals"));
+    let module = testdata::reflect_shader_fixture("globals");
 
     assert!(module.has_global_uniforms);
     let slots: Vec<_> = module
@@ -138,6 +129,7 @@ fn loose_globals_and_structs_of_resources() {
     assert_eq!(
         slots,
         [
+            ("$Globals", 0, 0),
             ("tex", 0, 1),
             ("samp", 0, 2),
             ("res.a", 0, 3),
@@ -155,7 +147,7 @@ fn loose_globals_and_structs_of_resources() {
 fn user_attributes_end_up_on_their_bindings() {
     use slang_shady::AttributeArg;
 
-    let module = load(&testdata::get_shader_fixture_reflection_data("named"));
+    let module = testdata::reflect_shader_fixture("named");
     let named = |name| binding(&module, name).string_attribute("PipelineGlobalResource");
 
     assert_eq!(named("params"), Some("params"));
@@ -227,7 +219,7 @@ fn field(name: &str, offset: u32, size: u32, attrs: &[&str]) -> (String, u32, u3
 
 #[test]
 fn vk_push_constant_fields_have_offsets_across_nested_structs() {
-    let module = load(&testdata::get_shader_fixture_reflection_data("push_attrs"));
+    let module = testdata::reflect_shader_fixture("push_attrs");
     let expected = [
         field("push.tint", 0, 8, &["push.tint"]),
         field("push.middle.indices", 8, 8, &["middle.indices"]),
@@ -241,14 +233,14 @@ fn vk_push_constant_fields_have_offsets_across_nested_structs() {
     ];
 
     assert_eq!(module.max_push_constant_size(), 72);
-    // the json can't tell who uses the global block: every entry point gets it
-    for name in ["csMain", "csOther", "csIdle"] {
+    for name in ["csMain", "csOther"] {
         assert_eq!(push_fields(&module, name), expected, "{name}");
         let block = module.entry_points[name].push_constants.as_ref().unwrap();
         assert_eq!(block.size, 72);
         // the struct declaration's, not the variable's
         assert_eq!(block_tags(block), ["push"]);
     }
+    assert!(module.entry_points["csIdle"].push_constants.is_none());
     let block = module.entry_points["csMain"]
         .push_constants
         .as_ref()
@@ -264,9 +256,7 @@ fn vk_push_constant_fields_have_offsets_across_nested_structs() {
 
 #[test]
 fn entry_point_uniform_fields_have_offsets_across_nested_structs() {
-    let module = load(&testdata::get_shader_fixture_reflection_data(
-        "uniform_attrs",
-    ));
+    let module = testdata::reflect_shader_fixture("uniform_attrs");
 
     assert_eq!(
         push_fields(&module, "csMain"),
@@ -291,9 +281,7 @@ fn entry_point_uniform_fields_have_offsets_across_nested_structs() {
 
 #[test]
 fn entry_points_keep_their_own_uniform_fields() {
-    let module = load(&testdata::get_shader_fixture_reflection_data(
-        "distinct_uniforms",
-    ));
+    let module = testdata::reflect_shader_fixture("distinct_uniforms");
 
     assert_eq!(
         push_fields(&module, "csFirst"),
@@ -332,9 +320,7 @@ fn entry_points_keep_their_own_uniform_fields() {
 
 #[test]
 fn entry_points_sharing_a_uniform_struct_each_list_its_fields() {
-    let module = load(&testdata::get_shader_fixture_reflection_data(
-        "flat_uniform",
-    ));
+    let module = testdata::reflect_shader_fixture("flat_uniform");
     let expected = [field("p.a", 0, 8, &["a"]), field("p.b", 8, 8, &["b"])];
 
     assert_eq!(push_fields(&module, "csOne"), expected);
@@ -343,9 +329,7 @@ fn entry_points_sharing_a_uniform_struct_each_list_its_fields() {
 
 #[test]
 fn push_constants_without_attributes_have_none() {
-    let module = load(&testdata::get_shader_fixture_reflection_data(
-        "push_constants",
-    ));
+    let module = testdata::reflect_shader_fixture("push_constants");
 
     let block = module.entry_points["vsUniform"]
         .push_constants

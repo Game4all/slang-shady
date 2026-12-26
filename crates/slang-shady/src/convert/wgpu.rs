@@ -15,7 +15,10 @@ use crate::types::{
 pub enum WgpuConversionError {
     #[error("wgpu has no combined image samplers, bind the texture and the sampler separately")]
     CombinedImageSampler,
-    #[error("the storage texture has no known format, reflect with the SPIR-V to get it")]
+    #[error(
+        "the storage texture has no known format: it declares none or an unsupported one, or it \
+         was optimized out"
+    )]
     UnknownStorageFormat,
 }
 

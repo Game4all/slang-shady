@@ -10,20 +10,29 @@ use crate::{
 };
 
 impl ShaderReflection {
-    /// Loads the reflection from the given json and optional SPIR-V words.
-    pub fn from_sources(json: &str, spirv: Option<&[u32]>) -> Result<Self, ReflectionError> {
+    /// Loads the reflection from the json and the SPIR-V words that slangc wrote for one shader.
+    ///
+    /// ### Notes
+    /// - The shader must have been compiled **targetting a SPIR-V version >= 1.4.**
+    /// - The shader must have been compiled **with the flag `-fvk-use-entrypoint-name`** so the slang entrypoints match with SPIR-V
+    ///
+    pub fn from_sources(json: &str, spirv: &[u32]) -> Result<Self, ReflectionError> {
         let mut reflection = slangc_json::parse(json)?.flatten()?;
-        if let Some(words) = spirv {
-            spirv::apply_spirv_metadata(&mut reflection, spirv::scan(words)?)?;
-        }
+        spirv::apply_spirv_metadata(&mut reflection, spirv::scan(spirv)?)?;
         reflection.bindings.sort_by_key(Binding::slot);
         Ok(reflection)
     }
 
-    /// Reads the reflection json at `json_path`, and the SPIR-V binary at `spirv_path` when given.
+    /// Reads the reflection json at `json_path` and the SPIR-V binary at `spirv_path`, see
+    /// [`ShaderReflection::from_sources`].
+    ///
+    /// ### Notes
+    /// - The shader must have been compiled **targetting a SPIR-V version >= 1.4.**
+    /// - The shader must have been compiled **with the flag `-fvk-use-entrypoint-name`** so the slang entrypoints match with SPIR-V
+    ///
     pub fn load(
         json_path: impl AsRef<Path>,
-        spirv_path: Option<&Path>,
+        spirv_path: impl AsRef<Path>,
     ) -> Result<Self, ReflectionError> {
         let json_path = json_path.as_ref();
         let json = fs::read_to_string(json_path).map_err(|source| ReflectionError::Io {
@@ -31,16 +40,12 @@ impl ShaderReflection {
             source,
         })?;
 
-        let words = spirv_path
-            .map(|path| {
-                let bytes: Vec<u8> = fs::read(path).map_err(|source| ReflectionError::Io {
-                    path: path.to_owned(),
-                    source,
-                })?;
-                Ok::<_, ReflectionError>(spirv::get_spirv_words(&bytes)?)
-            })
-            .transpose()?;
+        let spirv_path = spirv_path.as_ref();
+        let bytes = fs::read(spirv_path).map_err(|source| ReflectionError::Io {
+            path: spirv_path.to_owned(),
+            source,
+        })?;
 
-        Self::from_sources(&json, words.as_deref())
+        Self::from_sources(&json, &spirv::get_spirv_words(&bytes)?)
     }
 }

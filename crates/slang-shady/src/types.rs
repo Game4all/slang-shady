@@ -64,7 +64,6 @@ pub enum BindingKind {
         read_only: bool,
     },
     Sampler {
-        /// Depth comparison. Only the SPIR-V shows it, so `false` without it.
         comparison: bool,
     },
     Texture {
@@ -82,8 +81,11 @@ pub enum BindingKind {
     /// Format and access come from the SPIR-V.
     StorageTexture {
         dimension: TextureDimension,
-        /// `None` without the SPIR-V, for `Unknown` or unmapped formats, or if the binding was
-        /// optimized out.
+        /// The texture format.
+        /// 
+        /// Can be `None` if :
+        /// - Format is `Unknown`, unmapped format.
+        /// - The binding was optimized out.
         format: Option<StorageFormat>,
         /// [`StorageAccess::ReadWrite`] unless the SPIR-V shows read-only or write-only.
         access: StorageAccess,
@@ -98,7 +100,7 @@ pub enum StorageAccess {
     ReadWrite,
 }
 
-/// Storage image formats from SPIR-V's `OpTypeImage`, minus those with no common API equivalent.
+/// Storage image formats that reflection can describe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum StorageFormat {
@@ -164,8 +166,7 @@ pub enum VertexFormat {
     Float16x4,
 }
 
-/// Name of the implicit buffer for loose `uniform` globals. Only in [`ShaderReflection::bindings`]
-/// with the SPIR-V, since the json doesn't list it.
+/// Name of the implicit buffer for loose `uniform` globals in [`ShaderReflection::bindings`].
 pub const GLOBALS_NAME: &str = "$Globals";
 
 /// A flattened resource binding entry that a shader declares, with its occupied descriptor slot.
@@ -253,8 +254,8 @@ pub struct EntryPoint {
     pub workgroup_size: [u32; 3],
     /// In location order.
     pub vertex_inputs: Vec<VertexInput>,
-    /// Binding slots the entry point uses. Requires SPIR-V source to be some.
-    pub used_bindings: Option<HashSet<Slot>>,
+    /// Binding slots the entry point uses.
+    pub used_bindings: HashSet<Slot>,
     /// The entry point's push constant block information.
     pub push_constants: Option<PushConstantBlock>,
 }
@@ -289,7 +290,9 @@ impl PushConstantBlock {
 
     /// A field by its path, see [`PushConstantField::name`].
     pub fn field(&self, name: &str) -> Option<&PushConstantField> {
-        self.fields.iter().find(|f: &&PushConstantField| f.name == name)
+        self.fields
+            .iter()
+            .find(|f: &&PushConstantField| f.name == name)
     }
 }
 
@@ -323,11 +326,9 @@ impl PushConstantField {
 }
 
 impl EntryPoint {
-    /// Whether the entry point uses a slot, `None` when that isn't known without the SPIR-V.
-    pub fn uses(&self, slot: Slot) -> Option<bool> {
-        self.used_bindings
-            .as_ref()
-            .map(|slots| slots.contains(&slot))
+    /// Whether the entry point uses a slot.
+    pub fn uses(&self, slot: Slot) -> bool {
+        self.used_bindings.contains(&slot)
     }
 }
 
@@ -336,7 +337,7 @@ impl EntryPoint {
 /// ### Data sources
 ///
 /// - The `slangc` reflection metadata retrieves bindings, user attributes, push constants, and entry points.
-/// - The shader's SPIR-V (if provided) enables retrieving storage texture format and access, per-entry-point usages, the loose globals buffer, and which entry points use the global push constant block, hence the push constant stages and ranges.
+/// - The shader's SPIR-V enables retrieving storage texture format and access, per-entry-point usages, the loose globals buffer, and which entry points use the global push constant block, hence the push constant stages and ranges.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShaderReflection {
@@ -345,8 +346,6 @@ pub struct ShaderReflection {
     pub has_global_uniforms: bool,
     /// Entry points, keyed by their name.
     pub entry_points: HashMap<String, EntryPoint>,
-    /// Whether the SPIR-V was read.
-    pub spirv_scanned: bool,
 }
 
 impl ShaderReflection {
@@ -365,10 +364,6 @@ impl ShaderReflection {
     }
 
     /// The stages with entry points that have push constants, see [`EntryPoint::push_constants`].
-    ///
-    /// Without SPIR-V 1.4+ the metadata can't tell which entry points use the global
-    /// `[[vk::push_constant]]` block, so every entry point without `uniform` parameters counts as
-    /// using it, if the shader declares one.
     pub fn push_constant_stages(&self) -> HashSet<ShaderStage> {
         self.push_constant_blocks()
             .map(|(stage, _)| stage)
@@ -378,8 +373,7 @@ impl ShaderReflection {
     /// For each stage with push constants, the byte range that its entry points' fields cover,
     /// rounded out to multiples of 4. This is the range to declare for the stage, it can be
     /// smaller than [`ShaderReflection::max_push_constant_size`]. A block listing no field covers its
-    /// whole size. The stages are the ones of [`ShaderReflection::push_constant_stages`], with the
-    /// same caveat without SPIR-V 1.4+.
+    /// whole size. The stages are the ones of [`ShaderReflection::push_constant_stages`].
     pub fn push_constant_ranges(&self) -> HashMap<ShaderStage, Range<u32>> {
         let mut ranges: HashMap<ShaderStage, Range<u32>> = HashMap::new();
         for (stage, block) in self.push_constant_blocks() {

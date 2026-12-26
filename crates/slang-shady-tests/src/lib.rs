@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use slang_shady::ShaderReflection;
+
 /// The directory holding a `<name>.spv` and `<name>.json` per `testdata/<name>.slang`.
 pub fn get_shader_fixtures_dir() -> &'static Path {
     Path::new(concat!(env!("OUT_DIR"), "/shaders"))
@@ -29,4 +31,13 @@ pub fn get_shader_fixture_spirv_bytes(name: &str) -> Vec<u8> {
 /// The words of the SPIR-V binary of `<name>.slang`.
 pub fn get_shader_fixture_spirv(name: &str) -> Vec<u32> {
     slang_shady::get_spirv_words(&get_shader_fixture_spirv_bytes(name)).unwrap()
+}
+
+/// The reflection of `<name>.slang`.
+pub fn reflect_shader_fixture(name: &str) -> ShaderReflection {
+    ShaderReflection::from_sources(
+        &get_shader_fixture_reflection_data(name),
+        &get_shader_fixture_spirv(name),
+    )
+    .unwrap()
 }

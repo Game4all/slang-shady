@@ -1,6 +1,6 @@
 //! Interface of a slang shader: bindings, push constants and entry points, as [`ShaderReflection`].
-//! Built from slangc's reflection json, and optionally from the SPIR-V too, which fills in what the
-//! json leaves out.
+//! Built from slangc's reflection json and from the SPIR-V, which fills in what the json leaves
+//! out.
 
 pub mod convert;
 mod error;

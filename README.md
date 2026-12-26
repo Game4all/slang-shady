@@ -7,7 +7,7 @@
 
 ## What is this
 
-This crate (or rather two crates) aim to provide a simple to use shader reflection API for [Slang](https://shader-slang.org). It reads the reflection JSON written by `slangc`, and optionally the compiled SPIR-V, to extract binding and type information, so you no longer have to keep descriptor sets and binding numbers up to date by hand in your code.
+This crate (or rather two crates) aim to provide a simple to use shader reflection API for [Slang](https://shader-slang.org). It reads the reflection JSON written by `slangc`, together with the compiled SPIR-V, to extract binding and type information, so you no longer have to keep descriptor sets and binding numbers up to date by hand in your code.
 
 The crate output is API-neutral data that you can map to `wgpu`, Vulkan (through `ash-rs`, `vulkanalia`, or maybe your own binding, who knows) and the types are serializable so you can combine them with the compiled SPIR-V to turn them into nice shader assets with reflection info built-in
 
@@ -54,14 +54,12 @@ fn main() {
 ### 2. Reflect them
 
 ```rust
-use std::path::Path;
-
 use slang_shady::ShaderReflection;
 
 fn main() -> Result<(), slang_shady::ReflectionError> {
     let reflection = ShaderReflection::load(
         concat!(env!("OUT_DIR"), "/fill.json"),
-        Some(Path::new(concat!(env!("OUT_DIR"), "/fill.spv"))),
+        concat!(env!("OUT_DIR"), "/fill.spv"),
     )?;
 
     // sorted by (set, binding)
@@ -72,7 +70,7 @@ fn main() -> Result<(), slang_shady::ReflectionError> {
     // look up a binding by its name in the shader
     if let Some(shadow) = reflection.binding("params.shadow") {
         let used = reflection.entry_points["csMain"].uses(shadow.slot());
-        println!("csMain uses params.shadow: {used:?}");
+        println!("csMain uses params.shadow: {used}");
     }
 
     // what to declare in the pipeline layout: the stages with push constants and, for each, the
@@ -99,6 +97,11 @@ fn main() -> Result<(), slang_shady::ReflectionError> {
 ```
 
 If you already have the data in memory, use `ShaderReflection::from_sources`, with `get_spirv_words` to turn SPIR-V bytes into words.
+
+Both files are required, and they have to come from the same `slangc` run. If you pick your own flags:
+
+- emit SPIR-V 1.4 or newer, older versions don't list the bindings each entry point uses
+- pass `-fvk-use-entrypoint-name`, so that the SPIR-V names its entry points as the reflection metadata does.
 
 ### Tagging bindings with attributes
 

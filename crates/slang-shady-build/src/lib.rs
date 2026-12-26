@@ -13,10 +13,8 @@ use thiserror::Error;
 pub const WGPU_SPIRV_FLAGS: &[&str] = &[
     "-target",
     "spirv",
-    // Pinned so a slangc update can't raise it. wgpu emits 1.5 on Vulkan 1.2. 1.4+ is needed for
-    // the binding usage scan.
     "-profile",
-    "spirv_1_5",
+    "spirv_1_4",
     // no glsl detour: the reflection json describes this emitter's output
     "-emit-spirv-directly",
     // entry points are looked up by name
