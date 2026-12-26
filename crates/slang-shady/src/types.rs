@@ -168,10 +168,41 @@ pub enum VertexFormat {
 /// with the SPIR-V, since the json doesn't list it.
 pub const GLOBALS_NAME: &str = "$Globals";
 
+/// A flattened resource binding entry that a shader declares, with its occupied descriptor slot.
+///
+/// ### Bindings are flattened
+///
+/// **A binding never contains other bindings.** A `ParameterBlock` or a struct of resources is turned
+/// into several sibling entries in [`ShaderReflection::bindings`], one per used descriptor slot. Only the dotted
+/// [`Binding::name`], and the shared [`Binding::set`] for a `ParameterBlock`, tell that they were declared together.
+///
+/// For instance, this resource block:
+///
+/// ```slang
+/// struct Material {
+///     float weights[8];
+///     float4 tint;
+///     Sampler2D albedo;
+/// };
+/// ParameterBlock<Material> material;
+/// ```
+///
+/// yields in reflection two separate binding entries, in the same set:
+///
+/// | name              | binding | kind                                             |
+/// |-------------------|---------|--------------------------------------------------|
+/// | `material`        | 0       | `UniformBuffer`, holds both `weights` and `tint` |
+/// | `material.albedo` | 1       | `CombinedImageSampler`                           |
+///
+/// The `material` entry is **not the block itself**, only the implicit uniform buffer for its plain
+/// data (scalars, vectors, arrays of them...). That buffer comes first and is named after the
+/// block. The plain fields are members of the buffer, not bindings, so they aren't listed. A block
+/// without plain data has no such entry, and its resources start at binding 0.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Binding {
-    /// Dotted path for resources inside a struct or a `ParameterBlock`, like `params.shadow`.
+    /// Dotted path for resources inside a struct or a `ParameterBlock`, like `params.shadow`. The
+    /// implicit uniform buffer of a `ParameterBlock` has the name of the block, like `params`.
     pub name: String,
     /// Set number for the binding.
     pub set: u32,
@@ -258,7 +289,7 @@ impl PushConstantBlock {
 
     /// A field by its path, see [`PushConstantField::name`].
     pub fn field(&self, name: &str) -> Option<&PushConstantField> {
-        self.fields.iter().find(|f| f.name == name)
+        self.fields.iter().find(|f: &&PushConstantField| f.name == name)
     }
 }
 
