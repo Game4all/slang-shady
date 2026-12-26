@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::{
     error::UnsupportedType,
     types::{
-        Attribute, AttributeArg, Binding, BindingKind, EntryPoint, PushConstantBlock,
+        Attribute, AttributeArg, Binding, BindingFlags, BindingKind, EntryPoint, PushConstantBlock,
         PushConstantField, SampleType, ShaderReflection, ShaderStage, StorageAccess,
         TextureDimension, VertexFormat, VertexInput,
     },
@@ -110,6 +110,13 @@ pub(crate) fn parse(json: &str) -> Result<SlangReflection, serde_json::Error> {
 }
 
 impl SlangReflection {
+    /// Whether the shader has loose `uniform` globals, whose buffer the json doesn't describe.
+    pub(crate) fn has_global_uniforms(&self) -> bool {
+        self.parameters
+            .iter()
+            .any(|p| p.binding.as_ref().is_some_and(|b| b.kind == "uniform"))
+    }
+
     pub(crate) fn flatten(&self) -> Result<ShaderReflection, UnsupportedType> {
         let mut out = ShaderReflection::default();
         // the `[[vk::push_constant]]` block, the biggest one if there are several
@@ -121,7 +128,11 @@ impl SlangReflection {
             };
             match binding.kind.as_str() {
                 "descriptorTableSlot" => {
+                    let first = out.bindings.len();
                     visit_var(&mut out, &param.name, param, binding.space, 0)?;
+                    for added in &mut out.bindings[first..] {
+                        added.flags |= BindingFlags::GLOBAL_RESOURCE;
+                    }
                 }
                 "subElementRegisterSpace" if param.ty.kind == "parameterBlock" => {
                     visit_block(&mut out, param, binding.index)?;
@@ -132,7 +143,8 @@ impl SlangReflection {
                         global_block = Some(push_constant_block(param, size));
                     }
                 }
-                "uniform" => out.has_global_uniforms = true,
+                // a loose global, their buffer is found in the SPIR-V
+                "uniform" => {}
                 other => {
                     return Err(build_unsupported(
                         &param.name,
@@ -412,6 +424,7 @@ fn emit(
         count,
         kind: binding_kind(path, ty)?,
         attributes: attributes.iter().map(Attribute::from).collect(),
+        flags: BindingFlags::empty(),
     });
     Ok(())
 }

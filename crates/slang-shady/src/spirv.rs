@@ -8,8 +8,8 @@ use spirv::{Decoration, ImageFormat, Op, StorageClass};
 use crate::{
     error::{ReflectionError, SpirvError, UnsupportedType},
     types::{
-        Binding, BindingKind, GLOBALS_NAME, SampleType, ShaderReflection, Slot, StorageAccess,
-        StorageFormat,
+        Binding, BindingFlags, BindingKind, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, SampleType,
+        ShaderReflection, Slot, StorageAccess, StorageFormat,
     },
 };
 
@@ -252,6 +252,7 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
 pub(crate) fn apply_spirv_metadata(
     reflection: &mut ShaderReflection,
     mut info: SpirvInfo,
+    has_global_uniforms: bool,
 ) -> Result<(), ReflectionError> {
     for binding in &mut reflection.bindings {
         let Some(found) = info.bindings.get(&binding.slot()) else {
@@ -300,7 +301,7 @@ pub(crate) fn apply_spirv_metadata(
         }
     }
 
-    if reflection.has_global_uniforms {
+    if has_global_uniforms {
         // the json doesn't describe the loose globals' buffer, so it is found here
         let described: HashSet<Slot> = reflection.bindings.iter().map(Binding::slot).collect();
         let mut undescribed = info
@@ -312,7 +313,7 @@ pub(crate) fn apply_spirv_metadata(
         if let Some(&(set, binding)) = undescribed.next() {
             if undescribed.next().is_some() {
                 return Err(UnsupportedType {
-                    name: GLOBALS_NAME.into(),
+                    name: GLOBAL_LOOSE_UNIFORMS_BINDING_NAME.into(),
                     detail: "can't tell which uniform buffer holds the loose globals, \
                              wrap them in a ConstantBuffer or a ParameterBlock"
                         .into(),
@@ -321,12 +322,13 @@ pub(crate) fn apply_spirv_metadata(
             }
 
             reflection.bindings.push(Binding {
-                name: GLOBALS_NAME.into(),
+                name: GLOBAL_LOOSE_UNIFORMS_BINDING_NAME.into(),
                 set,
                 binding,
                 count: None,
                 kind: BindingKind::UniformBuffer,
                 attributes: Vec::new(),
+                flags: BindingFlags::GLOBAL_LOOSE_UNIFORMS,
             });
         }
     }
@@ -423,7 +425,7 @@ mod tests {
         // a module without any entry point
         let info = scan(&[spirv::MAGIC_NUMBER, MIN_VERSION, 0, 0, 0]).unwrap();
         assert!(matches!(
-            apply_spirv_metadata(&mut reflection, info),
+            apply_spirv_metadata(&mut reflection, info, false),
             Err(ReflectionError::EntryPointMismatch { name }) if name == "csMain"
         ));
     }

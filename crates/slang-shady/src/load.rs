@@ -17,8 +17,13 @@ impl ShaderReflection {
     /// - The shader must have been compiled **with the flag `-fvk-use-entrypoint-name`** so the slang entrypoints match with SPIR-V
     ///
     pub fn from_sources(json: &str, spirv: &[u32]) -> Result<Self, ReflectionError> {
-        let mut reflection = slangc_json::parse(json)?.flatten()?;
-        spirv::apply_spirv_metadata(&mut reflection, spirv::scan(spirv)?)?;
+        let json = slangc_json::parse(json)?;
+        let mut reflection = json.flatten()?;
+        spirv::apply_spirv_metadata(
+            &mut reflection,
+            spirv::scan(spirv)?,
+            json.has_global_uniforms(),
+        )?;
         reflection.bindings.sort_by_key(Binding::slot);
         Ok(reflection)
     }

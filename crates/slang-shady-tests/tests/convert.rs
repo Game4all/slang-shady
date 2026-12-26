@@ -102,8 +102,8 @@ mod wgpu {
         ShaderReflection,
         convert::{ToFormat, ToStageFlags, TryToBindingType, WgpuConversionError, layout_entry},
         types::{
-            Binding, BindingKind, ShaderStage, StorageAccess, StorageFormat, TextureDimension,
-            VertexFormat,
+            Binding, BindingFlags, BindingKind, ShaderStage, StorageAccess, StorageFormat,
+            TextureDimension, VertexFormat,
         },
     };
     use slang_shady_tests::reflect_shader_fixture as reflect;
@@ -177,6 +177,7 @@ mod wgpu {
                 access: StorageAccess::ReadWrite,
             },
             attributes: vec![],
+            flags: BindingFlags::empty(),
         };
         assert_eq!(
             layout_entry(&unformatted, w::ShaderStages::COMPUTE),
@@ -200,6 +201,7 @@ mod wgpu {
             count: NonZeroU32::new(4),
             kind: BindingKind::UniformBuffer,
             attributes: vec![],
+            flags: BindingFlags::empty(),
         };
         let entry = layout_entry(&binding, w::ShaderStages::VERTEX).unwrap();
         assert_eq!(entry.binding, 3);

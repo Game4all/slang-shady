@@ -124,7 +124,7 @@ for binding in &reflection.bindings {
 }
 ```
 
-With this not a single hardcoded binding set and binding in the horizon! (At the expense of spending a lil more time automating the bind group creation)
+With this not a single hardcoded binding set and binding in the horizon! (At the expense of spending a lil more time automating the bind group creation).
 
 ### Converting types to your graphics API
 

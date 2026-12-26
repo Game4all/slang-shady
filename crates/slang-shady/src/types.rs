@@ -82,7 +82,7 @@ pub enum BindingKind {
     StorageTexture {
         dimension: TextureDimension,
         /// The texture format.
-        /// 
+        ///
         /// Can be `None` if :
         /// - Format is `Unknown`, unmapped format.
         /// - The binding was optimized out.
@@ -167,7 +167,25 @@ pub enum VertexFormat {
 }
 
 /// Name of the implicit buffer for loose `uniform` globals in [`ShaderReflection::bindings`].
-pub const GLOBALS_NAME: &str = "$Globals";
+/// That binding has [`BindingFlags::GLOBAL_LOOSE_UNIFORMS`].
+pub const GLOBAL_LOOSE_UNIFORMS_BINDING_NAME: &str = "$Globals";
+
+bitflags::bitflags! {
+    ///Extra flags about the binding, see [`Binding::flags`].
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    #[cfg_attr(
+        feature = "serde",
+        derive(serde::Serialize, serde::Deserialize),
+        serde(transparent)
+    )]
+    pub struct BindingFlags: u32 {
+        /// The binding is an implicitly created uniform buffer holding the loose `uniform` globals, like `uniform float time;`.
+        /// It is named [`GLOBAL_LOOSE_UNIFORMS_BINDING_NAME`].
+        const GLOBAL_LOOSE_UNIFORMS = 1 << 0;
+        /// The binding is a resource declared at global scope, outside of a parameter block.
+        const GLOBAL_RESOURCE = 1 << 1;
+    }
+}
 
 /// A flattened resource binding entry that a shader declares, with its occupied descriptor slot.
 ///
@@ -215,6 +233,8 @@ pub struct Binding {
     pub kind: BindingKind,
     /// User-defined attributes on the binding declaration.
     pub attributes: Vec<Attribute>,
+    /// Extra flags about the binding.
+    pub flags: BindingFlags,
 }
 
 impl Binding {
@@ -342,8 +362,6 @@ impl EntryPoint {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShaderReflection {
     pub bindings: Vec<Binding>,
-    /// Whether this shader contains loose uniform globals which aren't in a block.
-    pub has_global_uniforms: bool,
     /// Entry points, keyed by their name.
     pub entry_points: HashMap<String, EntryPoint>,
 }

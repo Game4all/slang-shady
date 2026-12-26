@@ -2,7 +2,7 @@
 //! vertex inputs.
 
 use slang_shady::{
-    Binding, PushConstantBlock, ShaderReflection,
+    Binding, BindingFlags, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, PushConstantBlock, ShaderReflection,
     types::{BindingKind, SampleType, ShaderStage, TextureDimension, VertexFormat},
 };
 use slang_shady_tests as testdata;
@@ -118,7 +118,6 @@ fn combined_image_samplers() {
 fn loose_globals_and_structs_of_resources() {
     let module = testdata::reflect_shader_fixture("globals");
 
-    assert!(module.has_global_uniforms);
     let slots: Vec<_> = module
         .bindings
         .iter()
@@ -140,6 +139,88 @@ fn loose_globals_and_structs_of_resources() {
     assert_eq!(
         binding(&module, "res.b").kind,
         BindingKind::StorageBuffer { read_only: true }
+    );
+}
+
+#[test]
+fn bindings_from_loose_globals_are_flagged() {
+    let module = testdata::reflect_shader_fixture("globals");
+    for found in &module.bindings {
+        let expected = if found.name == GLOBAL_LOOSE_UNIFORMS_BINDING_NAME {
+            BindingFlags::GLOBAL_LOOSE_UNIFORMS
+        } else {
+            BindingFlags::GLOBAL_RESOURCE
+        };
+        assert_eq!(found.flags, expected, "{}", found.name);
+    }
+
+    // nothing from a parameter block is global
+    let module = testdata::reflect_shader_fixture("fill");
+    for name in ["params", "params.shadow", "params.shadowSampler"] {
+        assert_eq!(
+            binding(&module, name).flags,
+            BindingFlags::empty(),
+            "{name}"
+        );
+    }
+    for name in ["output", "target"] {
+        assert_eq!(
+            binding(&module, name).flags,
+            BindingFlags::GLOBAL_RESOURCE,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn flags_tell_where_each_binding_was_declared() {
+    let module = testdata::reflect_shader_fixture("flags");
+    let mut flags: Vec<_> = module
+        .bindings
+        .iter()
+        .map(|b| (b.name.as_str(), b.flags))
+        .collect();
+    flags.sort_by_key(|&(name, _)| name);
+
+    let uniforms = BindingFlags::GLOBAL_LOOSE_UNIFORMS;
+    let global = BindingFlags::GLOBAL_RESOURCE;
+    let block = BindingFlags::empty();
+    assert_eq!(
+        flags,
+        [
+            (GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, uniforms),
+            ("frame", global),
+            ("layers", global),
+            ("material", block),
+            ("material.albedo", block),
+            ("material.extra.first", block),
+            ("material.extra.second", block),
+            ("output", global),
+            ("samplers.bilinear", block),
+            ("textures.first", global),
+            ("textures.second", global),
+        ]
+    );
+}
+
+#[test]
+fn no_binding_is_flagged_as_loose_uniforms_without_any() {
+    // `unused_globals` declares one, but it's optimized out
+    for fixture in ["fill", "named", "combined", "unused_globals"] {
+        let module = testdata::reflect_shader_fixture(fixture);
+        for found in &module.bindings {
+            assert!(
+                !found.flags.contains(BindingFlags::GLOBAL_LOOSE_UNIFORMS),
+                "{fixture}: {}",
+                found.name
+            );
+        }
+    }
+
+    let module = testdata::reflect_shader_fixture("unused_globals");
+    assert_eq!(
+        binding(&module, "output").flags,
+        BindingFlags::GLOBAL_RESOURCE
     );
 }
 

@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 
 use slang_shady::{
-    Binding, GLOBALS_NAME, ReflectionError, ShaderReflection, Slot,
+    Binding, BindingFlags, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, ReflectionError, ShaderReflection,
+    Slot,
     types::{BindingKind, SampleType, ShaderStage, StorageAccess, StorageFormat},
 };
 use slang_shady_tests as testdata;
@@ -137,10 +138,12 @@ fn an_entry_point_with_two_push_constant_blocks_is_an_error() {
 fn loose_globals_get_a_binding_from_the_spirv() {
     let reflection = testdata::reflect_shader_fixture("globals");
 
-    assert!(reflection.has_global_uniforms);
-    let globals = reflection.binding(GLOBALS_NAME).unwrap();
+    let globals = reflection
+        .binding(GLOBAL_LOOSE_UNIFORMS_BINDING_NAME)
+        .unwrap();
     assert_eq!(globals.slot(), (0, 0));
     assert_eq!(globals.kind, BindingKind::UniformBuffer);
+    assert_eq!(globals.flags, BindingFlags::GLOBAL_LOOSE_UNIFORMS);
     // bindings come in slot order, the globals' buffer included
     let slots: Vec<_> = reflection.bindings.iter().map(Binding::slot).collect();
     assert!(slots.is_sorted());
