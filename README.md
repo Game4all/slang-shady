@@ -37,7 +37,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 
     let slangc = SlangCompile::new()
-        .flags(WGPU_SPIRV_FLAGS) // you can use those prebuilt flags if you use WGPU, else you'll need to look these up for now
+        .flags(WGPU_SPIRV_FLAGS) // or VULKAN_SPIRV_FLAGS for a Vulkan renderer
         .add_include("shaders/lib");
 
     if let Err(err) = slangc.compile(

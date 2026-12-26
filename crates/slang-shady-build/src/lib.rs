@@ -21,6 +21,17 @@ pub const WGPU_SPIRV_FLAGS: &[&str] = &[
     "-fvk-use-entrypoint-name",
 ];
 
+/// slangc flags for a Vulkan renderer, to pass to [`SlangCompile::flags`]. The SPIR-V they
+/// emit is version 1.4, which needs Vulkan 1.2, or Vulkan 1.1 with `VK_KHR_spirv_1_4`.
+pub const VULKAN_SPIRV_FLAGS: &[&str] = &[
+    "-target",
+    "spirv",
+    "-profile",
+    "spirv_1_4",
+    "-emit-spirv-directly",
+    "-fvk-use-entrypoint-name",
+];
+
 /// Why running slangc failed: compiling a shader, or reading its supported language versions.
 #[derive(Debug, Error)]
 pub enum SlangCompileError {
@@ -55,7 +66,7 @@ pub struct SlangCompile {
 }
 
 impl SlangCompile {
-    /// An invocation with no flags: add [`WGPU_SPIRV_FLAGS`] or your own.
+    /// An invocation with no flags: add [`WGPU_SPIRV_FLAGS`], [`VULKAN_SPIRV_FLAGS`] or your own.
     pub fn new() -> Self {
         Self::default()
     }
