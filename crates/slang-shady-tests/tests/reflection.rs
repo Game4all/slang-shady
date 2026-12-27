@@ -1,9 +1,11 @@
-//! What the reflection says about the testdata shaders: bindings, attributes, push constants and
-//! vertex inputs.
+//! What the shader reflection says about the testdata shaders: bindings, attributes, push constants and vertex inputs.
 
 use slang_shady::{
     Binding, BindingFlags, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, PushConstantBlock, ShaderReflection,
-    types::{BindingKind, SampleType, ShaderStage, TextureDimension, VertexFormat},
+    types::{
+        BindingKind, SampleType, ShaderStage, StorageAccess, StorageFormat, TextureDimension,
+        VertexFormat,
+    },
 };
 use slang_shady_tests as testdata;
 
@@ -55,38 +57,37 @@ fn vertex_id_is_not_a_vertex_input() {
 fn parameter_block_gets_its_own_set_with_an_implicit_buffer() {
     let module = testdata::reflect_shader_fixture("fill");
 
-    let slots: Vec<_> = module
+    let found: Vec<_> = module
         .bindings
         .iter()
-        .map(|b| (b.name.as_str(), b.set, b.binding))
+        .map(|b| (b.name.as_str(), b.slot(), b.kind))
         .collect();
+
+    let shadow = BindingKind::Texture {
+        dimension: TextureDimension::D2,
+        sample_type: SampleType::Depth,
+        multisampled: false,
+    };
+
+    let comparison = BindingKind::Sampler { comparison: true };
+    let storage = BindingKind::StorageBuffer { read_only: false };
+    // the shader only writes to it, slang doesn't decorate that
+    let target = BindingKind::StorageTexture {
+        dimension: TextureDimension::D2,
+        format: Some(StorageFormat::Rgba16Float),
+        access: StorageAccess::WriteOnly,
+    };
+
     assert_eq!(
-        slots,
+        found,
         [
-            ("params", 0, 0),
-            ("params.shadow", 0, 1),
-            ("params.shadowSampler", 0, 2),
-            ("output", 1, 0),
-            ("target", 1, 1),
+            ("params", (0, 0), BindingKind::UniformBuffer),
+            ("params.shadow", (0, 1), shadow),
+            ("params.shadowSampler", (0, 2), comparison),
+            ("output", (1, 0), storage),
+            ("target", (1, 1), target),
         ]
     );
-
-    assert_eq!(binding(&module, "params").kind, BindingKind::UniformBuffer);
-    assert!(matches!(
-        binding(&module, "params.shadow").kind,
-        BindingKind::Texture {
-            sample_type: SampleType::Depth,
-            ..
-        }
-    ));
-    assert_eq!(
-        binding(&module, "output").kind,
-        BindingKind::StorageBuffer { read_only: false }
-    );
-    assert!(matches!(
-        binding(&module, "target").kind,
-        BindingKind::StorageTexture { .. }
-    ));
     assert_eq!(module.entry_points["csMain"].workgroup_size, [8, 8, 1]);
     assert_eq!(module.max_push_constant_size(), 0);
 }
@@ -111,7 +112,12 @@ fn combined_image_samplers() {
         };
         assert_eq!((found.slot(), found.kind), (slot, expected), "{name}");
     }
+
     assert_eq!(binding(&module, "many").count.map(|c| c.get()), Some(3));
+    let entry = &module.entry_points["csMain"];
+    for found in &module.bindings {
+        assert!(entry.uses(found.slot()), "{}", found.name);
+    }
 }
 
 #[test]
@@ -137,39 +143,13 @@ fn loose_globals_and_structs_of_resources() {
         ]
     );
     assert_eq!(
+        binding(&module, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME).kind,
+        BindingKind::UniformBuffer
+    );
+    assert_eq!(
         binding(&module, "res.b").kind,
         BindingKind::StorageBuffer { read_only: true }
     );
-}
-
-#[test]
-fn bindings_from_loose_globals_are_flagged() {
-    let module = testdata::reflect_shader_fixture("globals");
-    for found in &module.bindings {
-        let expected = if found.name == GLOBAL_LOOSE_UNIFORMS_BINDING_NAME {
-            BindingFlags::GLOBAL_LOOSE_UNIFORMS
-        } else {
-            BindingFlags::GLOBAL_RESOURCE
-        };
-        assert_eq!(found.flags, expected, "{}", found.name);
-    }
-
-    // nothing from a parameter block is global
-    let module = testdata::reflect_shader_fixture("fill");
-    for name in ["params", "params.shadow", "params.shadowSampler"] {
-        assert_eq!(
-            binding(&module, name).flags,
-            BindingFlags::empty(),
-            "{name}"
-        );
-    }
-    for name in ["output", "target"] {
-        assert_eq!(
-            binding(&module, name).flags,
-            BindingFlags::GLOBAL_RESOURCE,
-            "{name}"
-        );
-    }
 }
 
 #[test]
@@ -204,24 +184,11 @@ fn flags_tell_where_each_binding_was_declared() {
 }
 
 #[test]
-fn no_binding_is_flagged_as_loose_uniforms_without_any() {
-    // `unused_globals` declares one, but it's optimized out
-    for fixture in ["fill", "named", "combined", "unused_globals"] {
-        let module = testdata::reflect_shader_fixture(fixture);
-        for found in &module.bindings {
-            assert!(
-                !found.flags.contains(BindingFlags::GLOBAL_LOOSE_UNIFORMS),
-                "{fixture}: {}",
-                found.name
-            );
-        }
-    }
-
+fn optimized_out_loose_globals_have_no_binding() {
+    // `unused_globals` declares one, but nothing reads it
     let module = testdata::reflect_shader_fixture("unused_globals");
-    assert_eq!(
-        binding(&module, "output").flags,
-        BindingFlags::GLOBAL_RESOURCE
-    );
+    let names: Vec<_> = module.bindings.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["output"]);
 }
 
 #[test]
@@ -364,13 +331,17 @@ fn entry_point_uniform_fields_have_offsets_across_nested_structs() {
 fn entry_points_keep_their_own_uniform_fields() {
     let module = testdata::reflect_shader_fixture("distinct_uniforms");
 
-    assert_eq!(
-        push_fields(&module, "csFirst"),
-        [
-            field("first.a", 0, 8, &["first.a"]),
-            field("first.count", 8, 4, &[]),
-        ]
-    );
+    // two entry points taking the same struct each list its fields and attributes
+    for name in ["csFirst", "csFirstAgain"] {
+        assert_eq!(
+            push_fields(&module, name),
+            [
+                field("first.a", 0, 8, &["first.a"]),
+                field("first.count", 8, 4, &[]),
+            ],
+            "{name}"
+        );
+    }
     assert_eq!(
         push_fields(&module, "csSecond"),
         [
@@ -397,15 +368,6 @@ fn entry_points_keep_their_own_uniform_fields() {
     assert_eq!((size("csFirst"), size("csSecond")), (16, 24));
     // the aggregate is the biggest block
     assert_eq!(module.max_push_constant_size(), 24);
-}
-
-#[test]
-fn entry_points_sharing_a_uniform_struct_each_list_its_fields() {
-    let module = testdata::reflect_shader_fixture("flat_uniform");
-    let expected = [field("p.a", 0, 8, &["a"]), field("p.b", 8, 8, &["b"])];
-
-    assert_eq!(push_fields(&module, "csOne"), expected);
-    assert_eq!(push_fields(&module, "csTwo"), expected);
 }
 
 #[test]

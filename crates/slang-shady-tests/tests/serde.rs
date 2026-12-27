@@ -1,12 +1,12 @@
-//! `ShaderReflection` survives a trip through serde with the `serde` feature.
+//! Testing `serde` feature works with ShaderReflection
 
-use slang_shady::{BindingFlags, ShaderReflection};
+use slang_shady::{BindingFlags, ShaderReflection, types::EntryPoint};
 use slang_shady_tests as testdata;
 
 #[test]
 fn reflection_round_trips_through_json() {
-    // between them, every binding flag
-    for name in ["fill", "globals", "flags"] {
+    // between them: every binding flag, attributes, push constant fields and vertex inputs
+    for name in ["fill", "flags", "named", "push_attrs", "triangle"] {
         assert_round_trip(name);
     }
 }
@@ -31,7 +31,18 @@ fn assert_round_trip(fixture: &str) {
         let b = &restored.entry_points[name];
         assert_eq!((a.stage, a.workgroup_size), (b.stage, b.workgroup_size));
         assert_eq!(a.used_bindings, b.used_bindings);
+        assert_eq!(a.push_constants, b.push_constants, "{fixture}: {name}");
+        assert_eq!(vertex_inputs(a), vertex_inputs(b), "{fixture}: {name}");
     }
+}
+
+/// The vertex inputs in a form that can be compared.
+fn vertex_inputs(entry: &EntryPoint) -> Vec<String> {
+    entry
+        .vertex_inputs
+        .iter()
+        .map(|input| format!("{input:?}"))
+        .collect()
 }
 
 #[test]
@@ -47,43 +58,5 @@ fn binding_flags_serialize_as_their_names() {
     ] {
         assert_eq!(serde_json::to_string(&flags).unwrap(), json);
         assert_eq!(serde_json::from_str::<BindingFlags>(json).unwrap(), flags);
-    }
-}
-
-#[test]
-fn push_constants_round_trip_through_json() {
-    let original = testdata::reflect_shader_fixture("triangle");
-    assert!(original.max_push_constant_size() > 0);
-
-    let json = serde_json::to_string(&original).unwrap();
-    let restored: ShaderReflection = serde_json::from_str(&json).unwrap();
-
-    assert_eq!(
-        restored.max_push_constant_size(),
-        original.max_push_constant_size()
-    );
-    assert_eq!(
-        restored.push_constant_ranges(),
-        original.push_constant_ranges()
-    );
-}
-
-#[test]
-fn entry_point_push_constants_round_trip_through_json() {
-    let original = testdata::reflect_shader_fixture("push_attrs");
-    let block = original.entry_points["csMain"]
-        .push_constants
-        .as_ref()
-        .unwrap();
-    assert!(block.fields.iter().any(|f| !f.attributes.is_empty()));
-
-    let json = serde_json::to_string(&original).unwrap();
-    let restored: ShaderReflection = serde_json::from_str(&json).unwrap();
-
-    for (name, entry) in &original.entry_points {
-        assert_eq!(
-            restored.entry_points[name].push_constants, entry.push_constants,
-            "{name}"
-        );
     }
 }

@@ -23,6 +23,11 @@ struct Second
 [numthreads(1, 1, 1)]
 void csFirst(uniform First first) { first.a[0] = float4(first.count); }
 
+// the same struct as csFirst
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void csFirstAgain(uniform First first) { first.a[1] = float4(first.count); }
+
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void csSecond(uniform Second second) { second.b[0] = float4(second.c[0] + second.count); }
