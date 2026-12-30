@@ -1,7 +1,10 @@
 //! What the shader reflection says about the testdata shaders: bindings, attributes, push constants and vertex inputs.
 
+use std::collections::HashSet;
+
 use slang_shady::{
-    Binding, BindingFlags, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, PushConstantBlock, ShaderReflection,
+    BINDLESS_HEAP_BINDING_NAME, Binding, BindingFlags, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME,
+    PushConstantBlock, ShaderReflection, Slot,
     types::{
         BindingKind, SampleType, ShaderStage, StorageAccess, StorageFormat, TextureDimension,
         VertexFormat,
@@ -387,4 +390,110 @@ fn push_constants_without_attributes_have_none() {
     assert_eq!(global.fields.len(), 1);
     assert_eq!(global.fields[0].name, "push.tint");
     assert!(global.attributes.is_empty());
+}
+
+/// The slot and kind of each bindless heap.
+fn heaps(module: &ShaderReflection) -> Vec<(Slot, BindingKind)> {
+    module
+        .bindings
+        .iter()
+        .filter(|b| b.flags.contains(BindingFlags::BINDLESS_HANDLE_SLOT))
+        .map(|b| {
+            assert_eq!(b.name, BINDLESS_HEAP_BINDING_NAME);
+            assert_eq!(b.count, None);
+            (b.slot(), b.kind)
+        })
+        .collect()
+}
+
+fn texture_2d(sample_type: SampleType) -> BindingKind {
+    BindingKind::Texture {
+        dimension: TextureDimension::D2,
+        sample_type,
+        multisampled: false,
+    }
+}
+
+#[test]
+fn descriptor_handles_are_reflected_as_their_heaps() {
+    let module = testdata::reflect_shader_fixture("bindless");
+    let float = SampleType::Float { filterable: true };
+
+    let expected = [
+        ((1, 0), BindingKind::Sampler { comparison: false }),
+        ((1, 0), BindingKind::Sampler { comparison: true }),
+        (
+            (1, 1),
+            BindingKind::CombinedImageSampler {
+                dimension: TextureDimension::D2,
+                sample_type: float,
+                multisampled: false,
+            },
+        ),
+        // `color` and `shadow` are the same type of handle, sampled both ways
+        ((1, 2), texture_2d(float)),
+        ((1, 2), texture_2d(SampleType::Depth)),
+        ((1, 2), texture_2d(SampleType::Uint)),
+        (
+            (1, 2),
+            BindingKind::Texture {
+                dimension: TextureDimension::Cube,
+                sample_type: float,
+                multisampled: false,
+            },
+        ),
+        // `colors` and `indices` are alike once reduced to a kind
+        ((1, 2), BindingKind::StorageBuffer { read_only: true }),
+        ((1, 2), BindingKind::StorageBuffer { read_only: false }),
+        ((1, 2), BindingKind::UniformBuffer),
+        (
+            (1, 2),
+            BindingKind::StorageTexture {
+                dimension: TextureDimension::D2,
+                format: None,
+                access: StorageAccess::WriteOnly,
+            },
+        ),
+    ];
+    let found = heaps(&module);
+    assert_eq!(found.len(), expected.len(), "{found:?}");
+    assert_eq!(
+        found.into_iter().collect::<HashSet<_>>(),
+        expected.into_iter().collect()
+    );
+
+    // `(1, 1)` holds one kind, the other slots of the set several
+    for heap in module.bindings.iter().filter(|b| b.set == 1) {
+        let aliased = heap.flags.contains(BindingFlags::ALIASED_BINDING);
+        assert_eq!(aliased, heap.binding != 1, "{:?}", heap.kind);
+    }
+
+    // the constant buffer heap isn't taken for the loose globals
+    let declared: Vec<_> = module
+        .bindings
+        .iter()
+        .filter(|b| !b.flags.contains(BindingFlags::BINDLESS_HANDLE_SLOT))
+        .map(|b| (b.name.as_str(), b.slot()))
+        .collect();
+    assert_eq!(
+        declared,
+        [
+            (GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, (0, 0)),
+            ("output", (0, 1))
+        ]
+    );
+
+    for slot in [(1, 0), (1, 1), (1, 2)] {
+        assert!(module.entry_points["csMain"].uses(slot), "{slot:?}");
+        assert!(!module.entry_points["csPlain"].uses(slot), "{slot:?}");
+    }
+}
+
+#[test]
+fn acceleration_structure_handles_have_no_heap() {
+    let module = testdata::reflect_shader_fixture("bindless_accel");
+    assert_eq!(
+        heaps(&module),
+        [((1, 2), texture_2d(SampleType::Float { filterable: true }))]
+    );
 }

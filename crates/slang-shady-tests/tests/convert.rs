@@ -193,6 +193,27 @@ mod wgpu {
     }
 
     #[test]
+    fn only_aliased_heaps_are_unsupported() {
+        let bindless = reflect("bindless");
+        let aliased: Vec<_> = bindless
+            .bindings
+            .iter()
+            .filter(|b| b.flags.contains(BindingFlags::ALIASED_BINDING))
+            .collect();
+        assert!(!aliased.is_empty());
+        for binding in aliased {
+            assert!(matches!(
+                layout_entry(binding, w::ShaderStages::COMPUTE),
+                Err(WgpuConversionError::UnsupportedFeature(_))
+            ));
+        }
+
+        // a heap alone in its slot converts
+        let accel = reflect("bindless_accel");
+        assert!(entry(&accel, "__slang_resource_heap").is_ok());
+    }
+
+    #[test]
     fn array_counts_carry_over() {
         let binding = Binding {
             name: "textures".into(),

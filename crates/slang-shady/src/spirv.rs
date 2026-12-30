@@ -3,11 +3,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use spirv::{Decoration, ImageFormat, Op, StorageClass};
+use spirv::{Decoration, Dim, ImageFormat, Op, StorageClass};
 
 use crate::{
     error::SpirvError,
-    types::{Slot, StorageAccess, StorageFormat},
+    types::{
+        BINDLESS_HEAP_BINDING_NAME, BindingKind, SampleType, Slot, StorageAccess, StorageFormat,
+        TextureDimension,
+    },
 };
 
 /// Minimum SPIR-V required = 1.4
@@ -41,6 +44,14 @@ pub(crate) struct SpirvVariable {
     pub kind: SpirvVariableKind,
 }
 
+/// One kind of resource that a `DescriptorHandle` heap holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SpirvHeap {
+    pub slot: Slot,
+    /// An error for a resource with no [`BindingKind`].
+    pub kind: Result<BindingKind, ()>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SpirvEntryPoint {
     pub used_slots: HashSet<Slot>,
@@ -50,23 +61,40 @@ pub(crate) struct SpirvEntryPoint {
 
 #[derive(Debug, Default)]
 pub(crate) struct SpirvInfo {
-    /// In declaration order. Several variables can share a slot.
+    /// In declaration order. Several variables can share a slot. The heaps aren't among them.
     pub variables: Vec<SpirvVariable>,
+    /// In declaration order. Several can share a slot, and repeat a kind.
+    pub bindless_heaps: Vec<SpirvHeap>,
     /// Keyed by name.
     pub entry_points: HashMap<String, SpirvEntryPoint>,
 }
 
 enum Ty {
-    Image { format: ImageFormat, storage: bool },
+    Int {
+        signed: bool,
+    },
+    Image {
+        sampled_type: u32,
+        dim: Option<Dim>,
+        arrayed: bool,
+        multisampled: bool,
+        format: ImageFormat,
+        storage: bool,
+    },
     Sampler,
     SampledImage(u32),
-    Array(u32),
+    Array {
+        element: u32,
+        unbounded: bool,
+    },
     Pointer(u32),
 }
 
 #[derive(Default)]
 struct VarUse {
     comparison: bool,
+    /// Sampled or fetched without depth comparison.
+    plain: bool,
     reads: bool,
     writes: bool,
 }
@@ -96,10 +124,14 @@ pub(crate) fn parse_spirv_words(words: &[u32]) -> Result<SpirvInfo, SpirvError> 
 
     let mut set_of: HashMap<u32, u32> = HashMap::new();
     let mut binding_of: HashMap<u32, u32> = HashMap::new();
+    let mut non_writable: HashSet<u32> = HashSet::new();
+    let mut heap_names: HashSet<u32> = HashSet::new();
     let mut types: HashMap<u32, Ty> = HashMap::new();
     let mut variables: Vec<(u32, u32, StorageClass)> = Vec::new();
+
     // push constant variables have no slot, so they are kept apart
     let mut push_constant_vars: HashSet<u32> = HashSet::new();
+
     // pointer and loaded value ids, mapped to their global variable
     let mut origin: HashMap<u32, u32> = HashMap::new();
     let mut sampled_images: HashMap<u32, (u32, u32)> = HashMap::new();
@@ -122,12 +154,22 @@ pub(crate) fn parse_spirv_words(words: &[u32]) -> Result<SpirvInfo, SpirvError> 
         let resolve = |origin: &HashMap<u32, u32>, id: u32| origin.get(&id).copied().unwrap_or(id);
 
         match op {
+            Op::Name => {
+                // OpName is always emitted by slangc regardless of the debug info level and optimization level
+                let name = inst.get(2..).and_then(|words| decode_string(words).ok());
+                if name.is_some_and(|(name, _)| name == BINDLESS_HEAP_BINDING_NAME) {
+                    heap_names.insert(arg(1)?);
+                }
+            }
             Op::Decorate => match Decoration::from_u32(arg(2)?) {
                 Some(Decoration::DescriptorSet) => {
                     set_of.insert(arg(1)?, arg(3)?);
                 }
                 Some(Decoration::Binding) => {
                     binding_of.insert(arg(1)?, arg(3)?);
+                }
+                Some(Decoration::NonWritable) => {
+                    non_writable.insert(arg(1)?);
                 }
                 _ => {}
             },
@@ -137,6 +179,10 @@ pub(crate) fn parse_spirv_words(words: &[u32]) -> Result<SpirvInfo, SpirvError> 
                 types.insert(
                     arg(1)?,
                     Ty::Image {
+                        sampled_type: arg(2)?,
+                        dim: Dim::from_u32(arg(3)?),
+                        arrayed: arg(5)? == 1,
+                        multisampled: arg(6)? == 1,
                         format,
                         storage: arg(7)? == 2,
                     },
@@ -149,7 +195,13 @@ pub(crate) fn parse_spirv_words(words: &[u32]) -> Result<SpirvInfo, SpirvError> 
                 types.insert(arg(1)?, Ty::Sampler);
             }
             Op::TypeArray | Op::TypeRuntimeArray => {
-                types.insert(arg(1)?, Ty::Array(arg(2)?));
+                let element = arg(2)?;
+                let unbounded = op == Op::TypeRuntimeArray;
+                types.insert(arg(1)?, Ty::Array { element, unbounded });
+            }
+            Op::TypeInt => {
+                let signed = arg(3)? == 1;
+                types.insert(arg(1)?, Ty::Int { signed });
             }
             Op::TypePointer => {
                 types.insert(arg(1)?, Ty::Pointer(arg(3)?));
@@ -191,6 +243,23 @@ pub(crate) fn parse_spirv_words(words: &[u32]) -> Result<SpirvInfo, SpirvError> 
                         .comparison = true;
                 }
             }
+            Op::ImageSampleImplicitLod
+            | Op::ImageSampleExplicitLod
+            | Op::ImageSampleProjImplicitLod
+            | Op::ImageSampleProjExplicitLod
+            | Op::ImageGather
+            | Op::ImageFetch
+            | Op::ImageSparseSampleImplicitLod
+            | Op::ImageSparseSampleExplicitLod
+            | Op::ImageSparseGather
+            | Op::ImageSparseFetch => {
+                // fetches take an image, the others a sampled image
+                let image = match sampled_images.get(&arg(3)?) {
+                    Some(&(image, _)) => image,
+                    None => resolve(&origin, arg(3)?),
+                };
+                usage.entry(image).or_default().plain = true;
+            }
             Op::ImageRead | Op::ImageSparseRead => {
                 usage.entry(resolve(&origin, arg(3)?)).or_default().reads = true;
             }
@@ -220,25 +289,41 @@ pub(crate) fn parse_spirv_words(words: &[u32]) -> Result<SpirvInfo, SpirvError> 
             Some(Ty::Pointer(pointee)) => types.get(pointee),
             _ => None,
         };
-        while let Some(Ty::Array(element) | Ty::SampledImage(element)) = ty {
-            ty = types.get(element);
+
+        let is_heap = heap_names.contains(&var)
+            && matches!(
+                ty,
+                Some(Ty::Array {
+                    unbounded: true,
+                    ..
+                })
+            );
+
+        let mut combined = false;
+        while let Some(&(Ty::Array { element, .. } | Ty::SampledImage(element))) = ty {
+            combined |= matches!(ty, Some(Ty::SampledImage(_)));
+            ty = types.get(&element);
         }
 
         let var_use = usage.get(&var);
         let compared = var_use.is_some_and(|u| u.comparison);
+
+        if is_heap {
+            let read_only = non_writable.contains(&var);
+            let kinds = extract_heap_kinds(class, ty, &types, combined, read_only, var_use);
+            info.bindless_heaps
+                .extend(kinds.into_iter().map(|kind| SpirvHeap { slot, kind }));
+            continue;
+        }
+
         let kind = match ty {
             Some(&Ty::Image {
                 format,
                 storage: true,
+                ..
             }) => SpirvVariableKind::StorageImage {
                 format: map_storage_format(format),
-                access: match var_use {
-                    Some(u) if u.writes && !u.reads => StorageAccess::WriteOnly,
-                    Some(u) if u.reads && !u.writes => StorageAccess::ReadOnly,
-                    // also when it's passed to a function we don't follow: read-write is the
-                    // safe default
-                    _ => StorageAccess::ReadWrite,
-                },
+                access: storage_access(var_use),
             },
             Some(Ty::Image { storage: false, .. }) => SpirvVariableKind::Image { compared },
             Some(Ty::Sampler) => SpirvVariableKind::Sampler { compared },
@@ -263,6 +348,110 @@ pub(crate) fn parse_spirv_words(words: &[u32]) -> Result<SpirvInfo, SpirvError> 
     }
 
     Ok(info)
+}
+
+/// What a `DescriptorHandle` heap holds, from its element type `ty`: two kinds for a texture that is
+/// sampled both with and without depth comparison, else one. `combined` if the elements are sampled
+/// images, `read_only` if the heap is decorated `NonWritable`.
+fn extract_heap_kinds(
+    class: StorageClass,
+    ty: Option<&Ty>,
+    types: &HashMap<u32, Ty>,
+    combined: bool,
+    read_only: bool,
+    var_use: Option<&VarUse>,
+) -> Vec<Result<BindingKind, ()>> {
+    let compared = var_use.is_some_and(|u| u.comparison);
+    let kind = match (class, ty) {
+        (StorageClass::Uniform, _) => Ok(BindingKind::UniformBuffer),
+        (StorageClass::StorageBuffer, _) => Ok(BindingKind::StorageBuffer { read_only }),
+        (_, Some(Ty::Sampler)) => Ok(BindingKind::Sampler {
+            comparison: compared,
+        }),
+        (
+            _,
+            Some(&Ty::Image {
+                dim,
+                arrayed,
+                format,
+                storage: true,
+                ..
+            }),
+        ) => texture_dimension(dim, arrayed).map(|dimension| BindingKind::StorageTexture {
+            dimension,
+            format: map_storage_format(format),
+            access: storage_access(var_use),
+        }),
+        (
+            _,
+            Some(&Ty::Image {
+                sampled_type,
+                dim,
+                arrayed,
+                multisampled,
+                storage: false,
+                ..
+            }),
+        ) => {
+            let texture = |sample_type| {
+                let dimension = texture_dimension(dim, arrayed)?;
+                Ok(if combined {
+                    BindingKind::CombinedImageSampler {
+                        dimension,
+                        sample_type,
+                        multisampled,
+                    }
+                } else {
+                    BindingKind::Texture {
+                        dimension,
+                        sample_type,
+                        multisampled,
+                    }
+                })
+            };
+            // handles of one texture type share their heap, so it can be read both ways
+            let mut kinds = Vec::new();
+            if compared {
+                kinds.push(texture(SampleType::Depth));
+            }
+            if !compared || var_use.is_some_and(|u| u.plain) {
+                kinds.push(texture(match types.get(&sampled_type) {
+                    Some(Ty::Int { signed: true }) => SampleType::Sint,
+                    Some(Ty::Int { signed: false }) => SampleType::Uint,
+                    _ => SampleType::Float {
+                        filterable: !multisampled,
+                    },
+                }));
+            }
+            return kinds;
+        }
+        _ => Err(()),
+    };
+    vec![kind]
+}
+
+/// How a storage image variable is accessed.
+fn storage_access(var_use: Option<&VarUse>) -> StorageAccess {
+    match var_use {
+        Some(u) if u.writes && !u.reads => StorageAccess::WriteOnly,
+        Some(u) if u.reads && !u.writes => StorageAccess::ReadOnly,
+        // also when it's passed to a function we don't follow: read-write is the safe default
+        _ => StorageAccess::ReadWrite,
+    }
+}
+
+/// The dimension of a heap's images, an error for the ones [`TextureDimension`] lacks.
+fn texture_dimension(dim: Option<Dim>, arrayed: bool) -> Result<TextureDimension, ()> {
+    use TextureDimension as T;
+    Ok(match (dim, arrayed) {
+        (Some(Dim::Dim1D), false) => T::D1,
+        (Some(Dim::Dim2D), false) => T::D2,
+        (Some(Dim::Dim2D), true) => T::D2Array,
+        (Some(Dim::Dim3D), false) => T::D3,
+        (Some(Dim::DimCube), false) => T::Cube,
+        (Some(Dim::DimCube), true) => T::CubeArray,
+        _ => return Err(()),
+    })
 }
 
 /// Reads a nul-terminated string packed in words, returns it with the number of words it took.

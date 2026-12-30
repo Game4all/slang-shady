@@ -167,8 +167,12 @@ pub enum VertexFormat {
 }
 
 /// Name of the implicit buffer for loose `uniform` globals in [`ShaderReflection::bindings`].
-/// That binding has [`BindingFlags::GLOBAL_LOOSE_UNIFORMS`].
+/// That binding has the [`BindingFlags::GLOBAL_LOOSE_UNIFORMS`] binding flag.
 pub const GLOBAL_LOOSE_UNIFORMS_BINDING_NAME: &str = "$Globals";
+
+/// Name of the implicit descriptor heaps for `DescriptorHandle`s in [`ShaderReflection::bindings`].
+/// Those bindings have the [`BindingFlags::BINDLESS_HANDLE_SLOT`] binding flag.
+pub const BINDLESS_HEAP_BINDING_NAME: &str = "__slang_resource_heap";
 
 bitflags::bitflags! {
     ///Extra flags about the binding, see [`Binding::flags`].
@@ -184,6 +188,22 @@ bitflags::bitflags! {
         const GLOBAL_LOOSE_UNIFORMS = 1 << 0;
         /// The binding is a resource declared at global scope, outside of a parameter block.
         const GLOBAL_RESOURCE = 1 << 1;
+        /// The binding is a heap (or an unbounded descriptor array if you prefer) that slangc creates implicitly for `DescriptorHandle`s.
+        /// The handles are indices into one of those heaps to index them.
+        ///
+        /// A slang bindless heap has [`BINDLESS_HEAP_BINDING_NAME`] as a binding name and
+        /// may also have multiple binding aliases on the same slot which also share the same flag and the [`BindingFlags::ALIASED_BINDING`] binding flag.
+        const BINDLESS_HANDLE_SLOT = 1 << 2;
+        /// Another binding aliases to the same binding slot.
+        ///
+        /// ### Note
+        ///
+        /// Several bindings can share a slot, one per kind of resource that is reached
+        /// through it. Vulkan's mutable descriptors (`VK_EXT_mutable_descriptor_type`) are made
+        /// for that.
+        ///
+        /// wgpu can't express that, so it'll explode when converting.
+        const ALIASED_BINDING = 1 << 3;
     }
 }
 
@@ -227,7 +247,7 @@ pub struct Binding {
     pub set: u32,
     /// Binding number in the set.
     pub binding: u32,
-    /// Length for a resource array.
+    /// Length for a resource array. `None` for a single resource.
     pub count: Option<NonZeroU32>,
     /// Type of the binding.
     pub kind: BindingKind,
@@ -352,12 +372,13 @@ impl EntryPoint {
     }
 }
 
-/// A reflection of a shader's bindings, push constants and entry points.
-///
-/// ### Data sources
-///
-/// - The `slangc` reflection metadata retrieves bindings, user attributes, push constants, and entry points.
-/// - The shader's SPIR-V enables retrieving storage texture format and access, per-entry-point usages, the loose globals buffer, and which entry points use the global push constant block, hence the push constant stages and ranges.
+/// The reflection of a shader.
+/// It exposes:
+/// - Resource bindings, with their slot, kind, array length, user attributes and flags, including
+///   the loose globals buffer and the bindless heaps.
+/// - Entry points, with their stage, workgroup size, vertex inputs and used binding slots.
+/// - Push constant blocks of the entry points, with their size, fields and user attributes.
+/// - Push constant budget: the biggest block size, the stages, and the byte range of each stage.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShaderReflection {
@@ -367,7 +388,8 @@ pub struct ShaderReflection {
 }
 
 impl ShaderReflection {
-    /// A binding by its shader name, see [`Binding::name`].
+    /// A binding by its shader name, see [`Binding::name`]. The bindless heaps share one name, so
+    /// filter [`Self::bindings`] by [`BindingFlags::BINDLESS_HANDLE_SLOT`] to get them all.
     pub fn binding(&self, name: &str) -> Option<&Binding> {
         self.bindings.iter().find(|b| b.name == name)
     }

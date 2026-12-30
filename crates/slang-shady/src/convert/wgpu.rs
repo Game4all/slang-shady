@@ -6,8 +6,8 @@ use wgpu_types as w;
 
 use super::{ToFormat, ToStageFlags, ToViewDimension, TryToBindingType};
 use crate::types::{
-    Binding, BindingKind, SampleType, ShaderStage, StorageAccess, StorageFormat, TextureDimension,
-    VertexFormat,
+    Binding, BindingFlags, BindingKind, SampleType, ShaderStage, StorageAccess, StorageFormat,
+    TextureDimension, VertexFormat,
 };
 
 /// What wgpu can't express.
@@ -20,6 +20,8 @@ pub enum WgpuConversionError {
          was optimized out"
     )]
     UnknownStorageFormat,
+    #[error("wgpu doesn't support {0}")]
+    UnsupportedFeature(&'static str),
 }
 
 impl ToStageFlags for ShaderStage {
@@ -202,10 +204,23 @@ impl ToFormat for VertexFormat {
 
 /// The bind group layout entry of a binding, visible from `visibility`. See
 /// [`TryToBindingType::try_to_binding_type`] for what the entry assumes.
+///
+/// ### Notes
+///
+/// A [`BindingFlags::BINDLESS_HANDLE_SLOT`] binding is an unbounded array: set the entry's `count`
+/// yourself.
+///
+/// A [`BindingFlags::ALIASED_BINDING`] one is a [`WgpuConversionError::UnsupportedFeature`].
 pub fn layout_entry(
     binding: &Binding,
     visibility: w::ShaderStages,
 ) -> Result<w::BindGroupLayoutEntry, WgpuConversionError> {
+    if binding.flags.contains(BindingFlags::ALIASED_BINDING) {
+        return Err(WgpuConversionError::UnsupportedFeature(
+            "multiple descriptors aliasing a single binding slot is not supported with wgpu",
+        ));
+    }
+
     Ok(w::BindGroupLayoutEntry {
         binding: binding.binding,
         visibility,

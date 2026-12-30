@@ -8,10 +8,10 @@ use spirv::StorageClass;
 use crate::{
     error::{ReflectionError, UnsupportedType},
     slangc_json::{SlangcBinding, SlangcBindingKind, SlangcEntryPoint, SlangcInfo},
-    spirv::{SpirvInfo, SpirvVariable, SpirvVariableKind},
+    spirv::{SpirvHeap, SpirvInfo, SpirvVariable, SpirvVariableKind},
     types::{
-        Binding, BindingFlags, BindingKind, EntryPoint, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME,
-        SampleType, ShaderReflection, Slot, StorageAccess,
+        BINDLESS_HEAP_BINDING_NAME, Binding, BindingFlags, BindingKind, EntryPoint,
+        GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, SampleType, ShaderReflection, Slot, StorageAccess,
     },
 };
 
@@ -57,7 +57,20 @@ use crate::{
 /// | `StorageTexture`                  | anything else, or none     | `format: None`, `access: ReadWrite`     |
 ///
 /// Bindings declared at global scope are flagged [`BindingFlags::GLOBAL_RESOURCE`]. The output is
-/// sorted by slot.
+/// sorted by slot, and those sharing theirs are flagged [`BindingFlags::ALIASED_BINDING`]: heaps
+/// of several kinds, or resources bound to the same slot by hand.
+///
+/// ### Bindless heaps
+///
+/// The reflection json doesn't describe the descriptor arrays that slangc creates for `DescriptorHandle`s,
+/// they come straight from the SPIR-V as unbounded arrays named [`BINDLESS_HEAP_BINDING_NAME`].
+///
+/// Each slot gets one binding per kind of resource in it, flagged with [`BindingFlags::BINDLESS_HANDLE_SLOT`].
+///
+/// A texture heap sampled both with and without depth comparison counts as two kinds. A resource with no [`BindingKind`],
+/// like a texel buffer, is a [`ReflectionError::Unsupported`].
+///
+/// Acceleration structure handles are addresses, they have no heap.
 ///
 /// ### Loose globals
 ///
@@ -75,13 +88,13 @@ use crate::{
 /// `$Globals` is flagged [`BindingFlags::GLOBAL_LOOSE_UNIFORMS`].
 ///
 /// **Known limitation:** other uniform buffers can be in such a slot, like the one of an entry
-/// point's `uniform ConstantBuffer<T>` parameter or a `DescriptorHandle<ConstantBuffer<T>>` heap.
-/// Alone, one is taken for `$Globals`. Among several, the declared slot can point at one of them,
-/// as slangc [can get it wrong](https://github.com/shader-slang/slang/issues/14013).
+/// point's `uniform ConstantBuffer<T>` parameter. Alone, one is taken for `$Globals`. Among
+/// several, the declared slot can point at one of them, as slangc
+/// [can get it wrong](https://github.com/shader-slang/slang/issues/14013).
 ///
 /// ### Errors
 ///
-/// Entry points are checked first, then push constants, then loose globals.
+/// Entry points are checked first, then push constants, then loose globals, then bindless heaps.
 pub(crate) fn reflect_shader(
     slangc: SlangcInfo,
     spirv: SpirvInfo,
@@ -105,7 +118,11 @@ pub(crate) fn reflect_shader(
         let loose_globals = find_loose_globals(&bindings, &spirv, slangc.loose_globals_slot)?;
         bindings.extend(loose_globals);
     }
+    bindings.extend(reflect_bindless_heaps(&spirv.bindless_heaps)?);
     bindings.sort_by_key(Binding::slot);
+
+    // flag bindings which share an aliased slot
+    flag_aliased_bindings(&mut bindings);
 
     Ok(ShaderReflection {
         bindings,
@@ -220,6 +237,44 @@ fn reflect_binding(declared: SlangcBinding, found: Option<&SpirvVariable>) -> Bi
     }
 }
 
+/// Flags the bindings that share their slot. `bindings` must be sorted by slot.
+fn flag_aliased_bindings(bindings: &mut [Binding]) {
+    for group in bindings.chunk_by_mut(|a, b| a.slot() == b.slot()) {
+        if group.len() > 1 {
+            for binding in group {
+                binding.flags |= BindingFlags::ALIASED_BINDING;
+            }
+        }
+    }
+}
+
+/// One binding per slot and kind of the `DescriptorHandle` heaps.
+fn reflect_bindless_heaps(heaps: &[SpirvHeap]) -> Result<Vec<Binding>, UnsupportedType> {
+    let mut seen = HashSet::new();
+    let mut bindings = Vec::new();
+
+    for heap in heaps {
+        let kind = heap.kind.map_err(|()| UnsupportedType {
+            name: BINDLESS_HEAP_BINDING_NAME.into(),
+            detail: "can't describe a `DescriptorHandle` to this kind of resource".into(),
+        })?;
+
+        // handles of different types can be alike once reduced to a kind
+        if seen.insert((heap.slot, kind)) {
+            bindings.push(Binding {
+                name: BINDLESS_HEAP_BINDING_NAME.into(),
+                set: heap.slot.0,
+                binding: heap.slot.1,
+                count: None,
+                kind,
+                attributes: Vec::new(),
+                flags: BindingFlags::BINDLESS_HANDLE_SLOT,
+            });
+        }
+    }
+    Ok(bindings)
+}
+
 /// The implicit buffer of the loose globals: the uniform buffer of the SPIR-V that none of the
 /// `described` bindings accounts for. `declared` is where the json says it is, which picks one
 /// when there are several.
@@ -274,6 +329,13 @@ mod tests {
         spirv::SpirvEntryPoint,
         types::{PushConstantBlock, ShaderStage, StorageFormat, TextureDimension},
     };
+
+    fn heap(slot: Slot, kind: BindingKind) -> SpirvHeap {
+        SpirvHeap {
+            slot,
+            kind: Ok(kind),
+        }
+    }
 
     fn declared(name: &str, slot: Slot, kind: SlangcBindingKind) -> SlangcBinding {
         SlangcBinding {
@@ -574,5 +636,112 @@ mod tests {
             result,
             Err(ReflectionError::Unsupported(err)) if err.name == GLOBAL_LOOSE_UNIFORMS_BINDING_NAME
         ));
+    }
+
+    #[test]
+    fn heaps_have_one_binding_per_slot_and_kind() {
+        let buffer = BindingKind::StorageBuffer { read_only: true };
+        let sampler = BindingKind::Sampler { comparison: false };
+        let reflection = reflect_shader(
+            SlangcInfo::default(),
+            SpirvInfo {
+                bindless_heaps: vec![
+                    heap((1, 2), buffer),
+                    heap((1, 0), sampler),
+                    heap((1, 2), BindingKind::UniformBuffer),
+                    heap((1, 2), buffer),
+                    heap((1, 0), sampler),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let found: Vec<_> = reflection
+            .bindings
+            .iter()
+            .map(|b| (b.slot(), b.kind, b.flags))
+            .collect();
+        // the sampler is repeated but is one kind, so its slot isn't aliased
+        let alone = BindingFlags::BINDLESS_HANDLE_SLOT;
+        let aliased = alone | BindingFlags::ALIASED_BINDING;
+        assert_eq!(
+            found,
+            [
+                ((1, 0), sampler, alone),
+                ((1, 2), buffer, aliased),
+                ((1, 2), BindingKind::UniformBuffer, aliased),
+            ]
+        );
+    }
+
+    #[test]
+    fn declared_bindings_sharing_a_slot_are_flagged() {
+        let sampler = |name, slot| declared(name, slot, SlangcBindingKind::Sampler);
+        let reflection = reflect_shader(
+            SlangcInfo {
+                bindings: vec![
+                    sampler("a", (0, 0)),
+                    sampler("alone", (0, 1)),
+                    sampler("b", (0, 0)),
+                ],
+                ..Default::default()
+            },
+            SpirvInfo::default(),
+        )
+        .unwrap();
+
+        let flags: Vec<_> = reflection
+            .bindings
+            .iter()
+            .map(|b| (b.name.as_str(), b.flags))
+            .collect();
+        let aliased = BindingFlags::ALIASED_BINDING;
+        assert_eq!(
+            flags,
+            [
+                ("a", aliased),
+                ("b", aliased),
+                ("alone", BindingFlags::empty())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_heap_without_a_binding_kind_is_an_error() {
+        let spirv = SpirvInfo {
+            bindless_heaps: vec![SpirvHeap {
+                slot: (1, 2),
+                kind: Err(()),
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            reflect_shader(SlangcInfo::default(), spirv),
+            Err(ReflectionError::Unsupported(err)) if err.name == BINDLESS_HEAP_BINDING_NAME
+        ));
+    }
+
+    #[test]
+    fn heaps_are_not_taken_for_the_loose_globals() {
+        let reflection = reflect_shader(
+            SlangcInfo {
+                has_loose_globals: true,
+                ..Default::default()
+            },
+            SpirvInfo {
+                variables: vec![uniform_buffer((0, 0))],
+                bindless_heaps: vec![heap((1, 2), BindingKind::UniformBuffer)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            slots(&reflection),
+            [
+                (GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, (0, 0)),
+                (BINDLESS_HEAP_BINDING_NAME, (1, 2)),
+            ]
+        );
     }
 }

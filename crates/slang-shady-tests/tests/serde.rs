@@ -6,7 +6,14 @@ use slang_shady_tests as testdata;
 #[test]
 fn reflection_round_trips_through_json() {
     // between them: every binding flag, attributes, push constant fields and vertex inputs
-    for name in ["fill", "flags", "named", "push_attrs", "triangle"] {
+    for name in [
+        "bindless",
+        "fill",
+        "flags",
+        "named",
+        "push_attrs",
+        "triangle",
+    ] {
         assert_round_trip(name);
     }
 }
@@ -55,6 +62,11 @@ fn binding_flags_serialize_as_their_names() {
             r#""GLOBAL_LOOSE_UNIFORMS""#,
         ),
         (BindingFlags::GLOBAL_RESOURCE, r#""GLOBAL_RESOURCE""#),
+        (
+            BindingFlags::BINDLESS_HANDLE_SLOT,
+            r#""BINDLESS_HANDLE_SLOT""#,
+        ),
+        (BindingFlags::ALIASED_BINDING, r#""ALIASED_BINDING""#),
     ] {
         assert_eq!(serde_json::to_string(&flags).unwrap(), json);
         assert_eq!(serde_json::from_str::<BindingFlags>(json).unwrap(), flags);
