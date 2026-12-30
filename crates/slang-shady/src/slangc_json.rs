@@ -18,6 +18,11 @@ pub(crate) struct SlangcInfo {
     pub bindings: Vec<SlangcBinding>,
     /// Whether there are loose `uniform` globals.
     pub has_loose_globals: bool,
+    // FIXME: trust this slot once slangc reports it right
+    // https://github.com/shader-slang/slang/issues/14013
+    /// The binding slot for the implict uniform buffer slang creates that
+    /// contains all loose uniforms.
+    pub loose_globals_slot: Option<Slot>,
     pub entry_points: Vec<SlangcEntryPoint>,
 }
 
@@ -71,7 +76,19 @@ pub(crate) struct SlangcEntryPoint {
 #[serde(rename_all = "camelCase", default)]
 struct SlangReflection {
     parameters: Vec<VarLayout>,
+    global_scope: Option<ScopeJson>,
     entry_points: Vec<EntryPointJson>,
+}
+
+/// How the global scope is laid out. Its `parameters` repeat the top level ones.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ScopeJson {
+    /// `constantBuffer` if the loose globals are gathered into an implicit buffer, else `none`.
+    kind: String,
+    /// The implicit buffer's own binding.
+    binding: Option<JsonBinding>,
+    bindings: Vec<JsonBinding>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -200,6 +217,22 @@ impl SlangReflection {
                     ));
                 }
             }
+        }
+
+        // Loose global uniform buffer handling
+        if let Some(scope) = &self.global_scope
+            && scope.kind == "constantBuffer"
+        {
+            out.has_loose_globals = true;
+            // FIXME: See https://github.com/shader-slang/slang/issues/14013
+            // The slot can be wrong, the json still says 0 when an explicit binding takes
+            // slot 0 or `-fvk-bind-globals` moves the buffer
+            out.loose_globals_slot = scope
+                .binding
+                .iter()
+                .chain(&scope.bindings)
+                .find(|b| b.kind == "descriptorTableSlot")
+                .map(|b| (b.space, b.index));
         }
 
         for entry in &self.entry_points {
@@ -658,6 +691,58 @@ mod tests {
 
     fn one_param(json: &str) -> SlangcInfo {
         load(&format!(r#"{{ "parameters": [ {json} ] }}"#))
+    }
+
+    #[test]
+    fn the_global_scope_tells_where_the_loose_globals_are() {
+        let scope = |json: &str| {
+            let info = load(&format!(r#"{{ "globalScope": {json} }}"#));
+            (info.has_loose_globals, info.loose_globals_slot)
+        };
+        assert_eq!(
+            scope(
+                r#"{ "kind": "constantBuffer",
+                     "binding": { "kind": "descriptorTableSlot", "index": 2 } }"#
+            ),
+            (true, Some((0, 2)))
+        );
+        assert_eq!(
+            scope(
+                r#"{ "kind": "constantBuffer",
+                     "binding": { "kind": "descriptorTableSlot", "space": 1, "index": 3 } }"#
+            ),
+            (true, Some((1, 3)))
+        );
+        // not a descriptor, there is no slot to take
+        assert_eq!(
+            scope(
+                r#"{ "kind": "constantBuffer",
+                     "binding": { "kind": "constantBuffer", "index": 0 } }"#
+            ),
+            (true, None)
+        );
+        assert_eq!(scope(r#"{ "kind": "none" }"#), (false, None));
+    }
+
+    #[test]
+    fn older_slangc_has_no_global_scope() {
+        let module = one_param(r#"{ "name": "time", "binding": { "kind": "uniform" } }"#);
+        assert!(module.has_loose_globals);
+        assert_eq!(module.loose_globals_slot, None);
+    }
+
+    #[test]
+    fn a_global_struct_mixing_data_and_resources_has_loose_globals() {
+        // it lists several bindings, so the parameters alone don't tell
+        let module = load(
+            r#"{ "parameters": [ { "name": "s", "bindings": [
+                     { "kind": "descriptorTableSlot", "index": 1 },
+                     { "kind": "uniform", "offset": 0, "size": 4 } ] } ],
+                 "globalScope": { "kind": "constantBuffer",
+                     "binding": { "kind": "descriptorTableSlot", "index": 0 } } }"#,
+        );
+        assert!(module.has_loose_globals);
+        assert_eq!(module.loose_globals_slot, Some((0, 0)));
     }
 
     #[test]

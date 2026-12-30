@@ -13,6 +13,8 @@ The crate output is API-neutral data that you can map to `wgpu`, Vulkan (through
 
 ## Installation
 
+Requires `slangc` **2026.16 or newer**, which ships with recent Vulkan SDKs or can be downloaded from the [Slang releases](https://github.com/shader-slang/slang/releases).
+
 ```toml
 [dependencies]
 slang-shady = { git = "https://github.com/Game4all/slang-shady" }

@@ -62,18 +62,22 @@ use crate::{
 /// ### Loose globals
 ///
 /// Their implicit buffer is pinpointed by elimination: it is in a `Uniform` storage class slot of
-/// the SPIR-V that no binding of the json has. Slots are counted, not variables.
+/// the SPIR-V that no binding of the json has. Since slangc v2026.16 the json also declares the buffer's slot (in 'globalScope'), which helps settle the choice.
 ///
-/// | json has loose globals | such slots | result                                                       |
-/// |------------------------|------------|--------------------------------------------------------------|
-/// | no                     | any        | nothing added                                                |
-/// | yes                    | 0          | nothing added, every global was optimized out                |
-/// | yes                    | 1          | `$Globals` in that slot, [`BindingFlags::GLOBAL_LOOSE_UNIFORMS`] |
-/// | yes                    | 2 or more  | [`ReflectionError::Unsupported`]                             |
+/// | json has loose globals | such slots                        | result                                        |
+/// |------------------------|-----------------------------------|-----------------------------------------------|
+/// | no                     | any                               | nothing added                                 |
+/// | yes                    | 0                                 | nothing added, every global was optimized out |
+/// | yes                    | 1                                 | `$Globals` in that slot                       |
+/// | yes                    | 2 or more, one is the declared    | `$Globals` in the declared slot               |
+/// | yes                    | 2 or more, none or no declared    | [`ReflectionError::Unsupported`]              |
+///
+/// `$Globals` is flagged [`BindingFlags::GLOBAL_LOOSE_UNIFORMS`].
 ///
 /// **Known limitation:** other uniform buffers can be in such a slot, like the one of an entry
 /// point's `uniform ConstantBuffer<T>` parameter or a `DescriptorHandle<ConstantBuffer<T>>` heap.
-/// They are then taken for `$Globals`, or make the choice ambiguous.
+/// Alone, one is taken for `$Globals`. Among several, the declared slot can point at one of them,
+/// as slangc [can get it wrong](https://github.com/shader-slang/slang/issues/14013).
 ///
 /// ### Errors
 ///
@@ -98,7 +102,7 @@ pub(crate) fn reflect_shader(
         .collect();
 
     if slangc.has_loose_globals {
-        let loose_globals = find_loose_globals(&bindings, &spirv)?;
+        let loose_globals = find_loose_globals(&bindings, &spirv, slangc.loose_globals_slot)?;
         bindings.extend(loose_globals);
     }
     bindings.sort_by_key(Binding::slot);
@@ -217,13 +221,15 @@ fn reflect_binding(declared: SlangcBinding, found: Option<&SpirvVariable>) -> Bi
 }
 
 /// The implicit buffer of the loose globals: the uniform buffer of the SPIR-V that none of the
-/// `described` bindings accounts for. 
-/// 
+/// `described` bindings accounts for. `declared` is where the json says it is, which picks one
+/// when there are several.
+///
 /// `None` if there is no such buffer, which means that every
 /// global was optimized out.
 fn find_loose_globals(
     described: &[Binding],
     spirv: &SpirvInfo,
+    declared: Option<Slot>,
 ) -> Result<Option<Binding>, UnsupportedType> {
     let described: HashSet<Slot> = described.iter().map(Binding::slot).collect();
     let undescribed: HashSet<Slot> = spirv
@@ -233,27 +239,32 @@ fn find_loose_globals(
         .map(|v| v.slot)
         .collect();
 
-    if undescribed.len() > 1 {
-        return Err(UnsupportedType {
-            name: GLOBAL_LOOSE_UNIFORMS_BINDING_NAME.into(),
-            detail: "can't tell which uniform buffer holds the loose globals, \
-                     wrap them in a ConstantBuffer or a ParameterBlock"
-                .into(),
-        });
-    }
+    // FIXME: `declared` can be wrong, so it only breaks ties. If it names another of the
+    // candidates, `$Globals` is put in the wrong slot
+    // https://github.com/shader-slang/slang/issues/14013
+    let slot = match declared.filter(|slot| undescribed.contains(slot)) {
+        Some(slot) => Some(slot),
+        None if undescribed.len() > 1 => {
+            return Err(UnsupportedType {
+                name: GLOBAL_LOOSE_UNIFORMS_BINDING_NAME.into(),
+                detail: "can't tell which uniform buffer holds the loose globals, \
+                         wrap them in a ConstantBuffer or a ParameterBlock"
+                    .into(),
+            });
+        }
+        // the only one, whatever the json says
+        None => undescribed.into_iter().next(),
+    };
 
-    Ok(undescribed
-        .into_iter()
-        .next()
-        .map(|(set, binding)| Binding {
-            name: GLOBAL_LOOSE_UNIFORMS_BINDING_NAME.into(),
-            set,
-            binding,
-            count: None,
-            kind: BindingKind::UniformBuffer,
-            attributes: Vec::new(),
-            flags: BindingFlags::GLOBAL_LOOSE_UNIFORMS,
-        }))
+    Ok(slot.map(|(set, binding)| Binding {
+        name: GLOBAL_LOOSE_UNIFORMS_BINDING_NAME.into(),
+        set,
+        binding,
+        count: None,
+        kind: BindingKind::UniformBuffer,
+        attributes: Vec::new(),
+        flags: BindingFlags::GLOBAL_LOOSE_UNIFORMS,
+    }))
 }
 
 #[cfg(test)]
@@ -309,10 +320,20 @@ mod tests {
         bindings: Vec<SlangcBinding>,
         variables: Vec<SpirvVariable>,
     ) -> Result<ShaderReflection, ReflectionError> {
+        with_declared_slot(None, bindings, variables)
+    }
+
+    /// [`with_loose_globals`], when the json also declares the buffer's slot.
+    fn with_declared_slot(
+        loose_globals_slot: Option<Slot>,
+        bindings: Vec<SlangcBinding>,
+        variables: Vec<SpirvVariable>,
+    ) -> Result<ShaderReflection, ReflectionError> {
         reflect_shader(
             SlangcInfo {
                 bindings,
                 has_loose_globals: true,
+                loose_globals_slot,
                 entry_points: Vec::new(),
             },
             SpirvInfo {
@@ -372,6 +393,23 @@ mod tests {
             reflection.push_constant_ranges()[&ShaderStage::Compute],
             0..24
         );
+    }
+
+    // built by hand: newer slangc versions refuse to compile such a shader
+    #[test]
+    fn an_entry_point_with_two_push_constant_blocks_is_an_error() {
+        let slangc = SlangcInfo {
+            entry_points: vec![compute_entry("csMain", Some(16))],
+            ..Default::default()
+        };
+        let spirv = SpirvInfo {
+            entry_points: [("csMain".to_owned(), used_entry(2))].into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            reflect_shader(slangc, spirv),
+            Err(ReflectionError::Unsupported(err)) if err.name == "csMain"
+        ));
     }
 
     #[test]
@@ -485,6 +523,45 @@ mod tests {
         // every global was optimized out
         let reflection = with_loose_globals(vec![frame()], vec![uniform_buffer((0, 1))]).unwrap();
         assert_eq!(slots(&reflection), [("frame", (0, 1))]);
+    }
+
+    #[test]
+    fn the_declared_slot_picks_among_several_buffers() {
+        let reflection = with_declared_slot(
+            Some((1, 0)),
+            Vec::new(),
+            vec![uniform_buffer((0, 0)), uniform_buffer((1, 0))],
+        )
+        .unwrap();
+        assert_eq!(
+            slots(&reflection),
+            [(GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, (1, 0))]
+        );
+    }
+
+    #[test]
+    fn the_spirv_wins_over_the_declared_slot() {
+        // the only buffer, wherever the json puts it
+        let reflection =
+            with_declared_slot(Some((0, 0)), Vec::new(), vec![uniform_buffer((0, 1))]).unwrap();
+        assert_eq!(
+            slots(&reflection),
+            [(GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, (0, 1))]
+        );
+
+        // every global was optimized out
+        let reflection = with_declared_slot(Some((0, 0)), Vec::new(), Vec::new()).unwrap();
+        assert!(reflection.bindings.is_empty());
+
+        // a declared slot that no candidate has settles nothing
+        assert!(matches!(
+            with_declared_slot(
+                Some((2, 0)),
+                Vec::new(),
+                vec![uniform_buffer((0, 0)), uniform_buffer((1, 0))],
+            ),
+            Err(ReflectionError::Unsupported(_))
+        ));
     }
 
     #[test]

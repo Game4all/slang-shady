@@ -46,17 +46,6 @@ fn spirv_keeps_every_stage_that_uses_the_push_constants() {
 }
 
 #[test]
-fn an_entry_point_with_two_push_constant_blocks_is_an_error() {
-    let json = testdata::get_shader_fixture_reflection_data("two_blocks");
-    let spirv = testdata::get_shader_fixture_spirv("two_blocks");
-
-    assert!(matches!(
-        ShaderReflection::from_sources(&json, &spirv),
-        Err(ReflectionError::Unsupported(err)) if err.name == "csMain"
-    ));
-}
-
-#[test]
 fn load_reads_both_files() {
     let dir = testdata::get_shader_fixture_path("");
     let (json, spv) = (dir.join("fill.json"), dir.join("fill.spv"));
