@@ -1,5 +1,5 @@
-//! What a shader declares, in API-neutral terms. Callers map them to their own API. Plain data:
-//! nothing here knows about the reflection json or the SPIR-V it is built from.
+//! What a shader declares, in API-neutral types and terms.
+//! Callers map them to their own API.
 
 use std::{
     collections::{HashMap, HashSet},

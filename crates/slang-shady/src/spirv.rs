@@ -1,41 +1,59 @@
-//! This module scans a SPIR-V binary to extract information about storage image formats and access,
-//! depth and comparison use, and the bindings each entry point uses.
+//! This module parses a SPIR-V binary into what it contains: the resource variables with how they
+//! are used, and what each entry point uses.
 
 use std::collections::{HashMap, HashSet};
 
 use spirv::{Decoration, ImageFormat, Op, StorageClass};
 
 use crate::{
-    error::{ReflectionError, SpirvError, UnsupportedType},
-    types::{
-        Binding, BindingFlags, BindingKind, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, SampleType,
-        ShaderReflection, Slot, StorageAccess, StorageFormat,
-    },
+    error::SpirvError,
+    types::{Slot, StorageAccess, StorageFormat},
 };
 
 /// Minimum SPIR-V required = 1.4
 const MIN_VERSION: u32 = 0x0001_0400;
 
-#[derive(Debug, Default, Clone, PartialEq)]
-pub(crate) struct SpirvBinding {
-    pub is_storage_image: bool,
-    /// `None` for a storage image whose format is `Unknown` or isn't one of [`StorageFormat`].
-    pub storage_format: Option<StorageFormat>,
-    pub storage_access: Option<StorageAccess>,
-    /// A sampled image that goes through a depth-compare sample.
-    pub is_depth: bool,
-    pub is_comparison: bool,
+/// What a resource variable is, and how the module uses it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SpirvVariableKind {
+    /// A sampled image, alone or combined with its sampler. `compared` if it goes through a
+    /// depth-compare sample.
+    Image {
+        compared: bool,
+    },
+    StorageImage {
+        /// `None` if the format is `Unknown` or isn't one of [`StorageFormat`].
+        format: Option<StorageFormat>,
+        access: StorageAccess,
+    },
+    Sampler {
+        compared: bool,
+    },
+    /// Buffers, and the types that nothing is read from.
+    Other,
+}
+
+/// A variable with a descriptor slot, or an array of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SpirvVariable {
+    pub slot: Slot,
+    pub class: StorageClass,
+    pub kind: SpirvVariableKind,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SpirvEntryPoint {
+    pub used_slots: HashSet<Slot>,
+    /// How many push constant blocks it uses.
+    pub push_constant_blocks: usize,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct SpirvInfo {
-    pub bindings: HashMap<Slot, SpirvBinding>,
-    /// Slots each entry point uses.
-    pub entry_usage: HashMap<String, HashSet<Slot>>,
-    /// Uniform buffer slots, including the implicit one for loose globals that the json omits.
-    pub uniform_buffers: HashSet<Slot>,
-    /// Entry points that use push constants, with how many blocks each uses.
-    pub push_constant_users: HashMap<String, usize>,
+    /// In declaration order. Several variables can share a slot.
+    pub variables: Vec<SpirvVariable>,
+    /// Keyed by name.
+    pub entry_points: HashMap<String, SpirvEntryPoint>,
 }
 
 enum Ty {
@@ -62,7 +80,7 @@ pub fn get_spirv_words(bytes: &[u8]) -> Result<Vec<u32>, SpirvError> {
     Ok(words.iter().copied().map(u32::from_le_bytes).collect())
 }
 
-pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
+pub(crate) fn parse_spirv_words(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
     if words.len() < 5 || words[0] != spirv::MAGIC_NUMBER {
         return Err(SpirvError::MissingMagic);
     }
@@ -206,134 +224,45 @@ pub(crate) fn scan(words: &[u32]) -> Result<SpirvInfo, SpirvError> {
             ty = types.get(element);
         }
 
-        if class == StorageClass::Uniform {
-            info.uniform_buffers.insert(slot);
-        }
-
         let var_use = usage.get(&var);
-        let mut binding = SpirvBinding::default();
-        match ty {
-            Some(&Ty::Image { format, storage }) => {
-                binding.is_depth = var_use.is_some_and(|u| u.comparison);
-                if storage {
-                    binding.is_storage_image = true;
-                    binding.storage_format = map_storage_format(format);
-                    binding.storage_access = Some(match var_use {
-                        Some(u) if u.writes && !u.reads => StorageAccess::WriteOnly,
-                        Some(u) if u.reads && !u.writes => StorageAccess::ReadOnly,
-                        // also when it's passed to a function we don't follow: read-write is the
-                        // safe default
-                        _ => StorageAccess::ReadWrite,
-                    });
-                }
-            }
-            Some(Ty::Sampler) => binding.is_comparison = var_use.is_some_and(|u| u.comparison),
-            _ => {}
-        }
-        info.bindings.insert(slot, binding);
+        let compared = var_use.is_some_and(|u| u.comparison);
+        let kind = match ty {
+            Some(&Ty::Image {
+                format,
+                storage: true,
+            }) => SpirvVariableKind::StorageImage {
+                format: map_storage_format(format),
+                access: match var_use {
+                    Some(u) if u.writes && !u.reads => StorageAccess::WriteOnly,
+                    Some(u) if u.reads && !u.writes => StorageAccess::ReadOnly,
+                    // also when it's passed to a function we don't follow: read-write is the
+                    // safe default
+                    _ => StorageAccess::ReadWrite,
+                },
+            },
+            Some(Ty::Image { storage: false, .. }) => SpirvVariableKind::Image { compared },
+            Some(Ty::Sampler) => SpirvVariableKind::Sampler { compared },
+            _ => SpirvVariableKind::Other,
+        };
+        info.variables.push(SpirvVariable { slot, class, kind });
     }
 
     for (name, interface) in entries {
-        let blocks = interface
+        let push_constant_blocks = interface
             .iter()
             .filter(|id| push_constant_vars.contains(id))
             .count();
-        if blocks > 0 {
-            info.push_constant_users.insert(name.clone(), blocks);
-        }
-        let slots = interface.into_iter().filter_map(slot_of).collect();
-        info.entry_usage.insert(name, slots);
+        let used_slots = interface.into_iter().filter_map(slot_of).collect();
+        info.entry_points.insert(
+            name,
+            SpirvEntryPoint {
+                used_slots,
+                push_constant_blocks,
+            },
+        );
     }
 
     Ok(info)
-}
-
-/// Fills in the ShaderReflection data with extra information from the SPIR-V.
-pub(crate) fn apply_spirv_metadata(
-    reflection: &mut ShaderReflection,
-    mut info: SpirvInfo,
-    has_global_uniforms: bool,
-) -> Result<(), ReflectionError> {
-    for binding in &mut reflection.bindings {
-        let Some(found) = info.bindings.get(&binding.slot()) else {
-            continue;
-        };
-        match &mut binding.kind {
-            BindingKind::Texture { sample_type, .. }
-            | BindingKind::CombinedImageSampler { sample_type, .. }
-                if found.is_depth =>
-            {
-                *sample_type = SampleType::Depth;
-            }
-            BindingKind::Sampler { comparison } => *comparison = found.is_comparison,
-            BindingKind::StorageTexture { format, access, .. } if found.is_storage_image => {
-                *format = found.storage_format;
-                *access = found.storage_access.unwrap_or(StorageAccess::ReadWrite);
-            }
-            _ => {}
-        }
-    }
-
-    for (name, entry) in &mut reflection.entry_points {
-        entry.used_bindings = info
-            .entry_usage
-            .remove(name)
-            .ok_or_else(|| ReflectionError::EntryPointMismatch { name: name.clone() })?;
-    }
-
-    if let Some((name, _)) = info
-        .push_constant_users
-        .iter()
-        .find(|&(_, &blocks)| blocks > 1)
-    {
-        return Err(UnsupportedType {
-            name: name.clone(),
-            detail: "uses several push constant blocks and Vulkan allows one per entry point, \
-                     don't mix a `[[vk::push_constant]]` block with `uniform` parameters"
-                .into(),
-        }
-        .into());
-    }
-
-    for (name, entry) in &mut reflection.entry_points {
-        if !info.push_constant_users.contains_key(name) {
-            entry.push_constants = None;
-        }
-    }
-
-    if has_global_uniforms {
-        // the json doesn't describe the loose globals' buffer, so it is found here
-        let described: HashSet<Slot> = reflection.bindings.iter().map(Binding::slot).collect();
-        let mut undescribed = info
-            .uniform_buffers
-            .iter()
-            .filter(|slot| !described.contains(slot));
-
-        // no such buffer means that every global was optimized out
-        if let Some(&(set, binding)) = undescribed.next() {
-            if undescribed.next().is_some() {
-                return Err(UnsupportedType {
-                    name: GLOBAL_LOOSE_UNIFORMS_BINDING_NAME.into(),
-                    detail: "can't tell which uniform buffer holds the loose globals, \
-                             wrap them in a ConstantBuffer or a ParameterBlock"
-                        .into(),
-                }
-                .into());
-            }
-
-            reflection.bindings.push(Binding {
-                name: GLOBAL_LOOSE_UNIFORMS_BINDING_NAME.into(),
-                set,
-                binding,
-                count: None,
-                kind: BindingKind::UniformBuffer,
-                attributes: Vec::new(),
-                flags: BindingFlags::GLOBAL_LOOSE_UNIFORMS,
-            });
-        }
-    }
-
-    Ok(())
 }
 
 /// Reads a nul-terminated string packed in words, returns it with the number of words it took.
@@ -400,34 +329,14 @@ fn map_storage_format(format: ImageFormat) -> Option<StorageFormat> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::EntryPoint;
 
     #[test]
     fn rejects_spirv_older_than_1_4() {
         assert!(matches!(
-            scan(&[spirv::MAGIC_NUMBER, 0x0001_0300, 0, 0, 0]),
+            parse_spirv_words(&[spirv::MAGIC_NUMBER, 0x0001_0300, 0, 0, 0]),
             Err(SpirvError::UnsupportedVersion { major: 1, minor: 3 })
         ));
-        assert!(scan(&[spirv::MAGIC_NUMBER, MIN_VERSION, 0, 0, 0]).is_ok());
-    }
-
-    #[test]
-    fn an_entry_point_missing_from_the_spirv_is_an_error() {
-        let entry = EntryPoint {
-            stage: None,
-            workgroup_size: [1, 1, 1],
-            vertex_inputs: Vec::new(),
-            used_bindings: HashSet::new(),
-            push_constants: None,
-        };
-        let mut reflection = ShaderReflection::default();
-        reflection.entry_points.insert("csMain".into(), entry);
-        // a module without any entry point
-        let info = scan(&[spirv::MAGIC_NUMBER, MIN_VERSION, 0, 0, 0]).unwrap();
-        assert!(matches!(
-            apply_spirv_metadata(&mut reflection, info, false),
-            Err(ReflectionError::EntryPointMismatch { name }) if name == "csMain"
-        ));
+        assert!(parse_spirv_words(&[spirv::MAGIC_NUMBER, MIN_VERSION, 0, 0, 0]).is_ok());
     }
 
     #[test]
@@ -436,14 +345,17 @@ mod tests {
             get_spirv_words(&[0; 3]),
             Err(SpirvError::Misaligned)
         ));
-        assert!(matches!(scan(&[1, 2, 3]), Err(SpirvError::MissingMagic)));
         assert!(matches!(
-            scan(&[0xdead_beef, 0, 0, 0, 0]),
+            parse_spirv_words(&[1, 2, 3]),
+            Err(SpirvError::MissingMagic)
+        ));
+        assert!(matches!(
+            parse_spirv_words(&[0xdead_beef, 0, 0, 0, 0]),
             Err(SpirvError::MissingMagic)
         ));
         // an instruction that claims to be longer than the module
         assert!(matches!(
-            scan(&[spirv::MAGIC_NUMBER, MIN_VERSION, 0, 0, 0, 5 << 16]),
+            parse_spirv_words(&[spirv::MAGIC_NUMBER, MIN_VERSION, 0, 0, 0, 5 << 16]),
             Err(SpirvError::MalformedInstruction { at: 5 })
         ));
     }

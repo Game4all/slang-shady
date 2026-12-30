@@ -1,21 +1,75 @@
-//! This module implements DTOs to parse the reflection metadata JSON that `slangc` produces.
+//! This module parses the reflection metadata JSON that `slangc` produces into what it declares:
+//! flattened bindings, and entry points.
 
-use std::{collections::HashSet, num::NonZeroU32};
+use std::num::NonZeroU32;
 
 use serde::Deserialize;
 
 use crate::{
-    error::UnsupportedType,
+    error::{ReflectionError, UnsupportedType},
     types::{
-        Attribute, AttributeArg, Binding, BindingFlags, BindingKind, EntryPoint, PushConstantBlock,
-        PushConstantField, SampleType, ShaderReflection, ShaderStage, StorageAccess,
-        TextureDimension, VertexFormat, VertexInput,
+        Attribute, AttributeArg, PushConstantBlock, PushConstantField, SampleType, ShaderStage,
+        Slot, TextureDimension, VertexFormat, VertexInput,
     },
 };
 
+#[derive(Debug, Default)]
+pub(crate) struct SlangcInfo {
+    pub bindings: Vec<SlangcBinding>,
+    /// Whether there are loose `uniform` globals.
+    pub has_loose_globals: bool,
+    pub entry_points: Vec<SlangcEntryPoint>,
+}
+
+/// A [`Binding`](crate::types::Binding) as the json describes it.
+#[derive(Debug)]
+pub(crate) struct SlangcBinding {
+    pub name: String,
+    pub slot: Slot,
+    pub count: Option<NonZeroU32>,
+    pub kind: SlangcBindingKind,
+    pub attributes: Vec<Attribute>,
+    /// Declared at global scope, outside of a parameter block.
+    pub is_global: bool,
+}
+
+/// The kind of a [`SlangcBinding`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SlangcBindingKind {
+    UniformBuffer,
+    StorageBuffer {
+        read_only: bool,
+    },
+    Sampler,
+    Texture {
+        dimension: TextureDimension,
+        sample_type: SampleType,
+        multisampled: bool,
+    },
+    CombinedImageSampler {
+        dimension: TextureDimension,
+        sample_type: SampleType,
+        multisampled: bool,
+    },
+    StorageTexture {
+        dimension: TextureDimension,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct SlangcEntryPoint {
+    pub name: String,
+    pub stage: Option<ShaderStage>,
+    pub workgroup_size: [u32; 3],
+    /// In location order.
+    pub vertex_inputs: Vec<VertexInput>,
+    /// The block the entry point has if it uses push constants.
+    pub push_constants: Option<PushConstantBlock>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub(crate) struct SlangReflection {
+struct SlangReflection {
     parameters: Vec<VarLayout>,
     entry_points: Vec<EntryPointJson>,
 }
@@ -105,20 +159,14 @@ struct EntryPointJson {
     thread_group_size: Option<[u32; 3]>,
 }
 
-pub(crate) fn parse(json: &str) -> Result<SlangReflection, serde_json::Error> {
-    serde_json::from_str(json)
+pub(crate) fn parse_slangc_metadata(json: &str) -> Result<SlangcInfo, ReflectionError> {
+    let reflection: SlangReflection = serde_json::from_str(json)?;
+    Ok(reflection.flatten()?)
 }
 
 impl SlangReflection {
-    /// Whether the shader has loose `uniform` globals, whose buffer the json doesn't describe.
-    pub(crate) fn has_global_uniforms(&self) -> bool {
-        self.parameters
-            .iter()
-            .any(|p| p.binding.as_ref().is_some_and(|b| b.kind == "uniform"))
-    }
-
-    pub(crate) fn flatten(&self) -> Result<ShaderReflection, UnsupportedType> {
-        let mut out = ShaderReflection::default();
+    fn flatten(&self) -> Result<SlangcInfo, UnsupportedType> {
+        let mut out = SlangcInfo::default();
         // the `[[vk::push_constant]]` block, the biggest one if there are several
         let mut global_block: Option<PushConstantBlock> = None;
 
@@ -129,13 +177,13 @@ impl SlangReflection {
             match binding.kind.as_str() {
                 "descriptorTableSlot" => {
                     let first = out.bindings.len();
-                    visit_var(&mut out, &param.name, param, binding.space, 0)?;
+                    visit_var(&mut out.bindings, &param.name, param, binding.space, 0)?;
                     for added in &mut out.bindings[first..] {
-                        added.flags |= BindingFlags::GLOBAL_RESOURCE;
+                        added.is_global = true;
                     }
                 }
                 "subElementRegisterSpace" if param.ty.kind == "parameterBlock" => {
-                    visit_block(&mut out, param, binding.index)?;
+                    visit_block(&mut out.bindings, param, binding.index)?;
                 }
                 "pushConstantBuffer" => {
                     let size = push_constant_size(&param.ty);
@@ -143,8 +191,8 @@ impl SlangReflection {
                         global_block = Some(push_constant_block(param, size));
                     }
                 }
-                // a loose global, their buffer is found in the SPIR-V
-                "uniform" => {}
+                // a loose global, their buffer isn't described
+                "uniform" => out.has_loose_globals = true,
                 other => {
                     return Err(build_unsupported(
                         &param.name,
@@ -180,17 +228,13 @@ impl SlangReflection {
                 }
                 vertex_inputs.sort_by_key(|input| input.location);
             }
-            out.entry_points.insert(
-                entry.name.clone(),
-                EntryPoint {
-                    stage,
-                    workgroup_size: entry.thread_group_size.unwrap_or([1, 1, 1]),
-                    vertex_inputs,
-                    // this is filled by SPIR-V reflection
-                    used_bindings: HashSet::new(),
-                    push_constants,
-                },
-            );
+            out.entry_points.push(SlangcEntryPoint {
+                name: entry.name.clone(),
+                stage,
+                workgroup_size: entry.thread_group_size.unwrap_or([1, 1, 1]),
+                vertex_inputs,
+                push_constants,
+            });
         }
 
         Ok(out)
@@ -320,7 +364,7 @@ fn uniform_params_size(params: &[VarLayout]) -> u32 {
 
 /// `set` holds the var's bindings. `offset` is added to nested binding indices.
 fn visit_var(
-    out: &mut ShaderReflection,
+    out: &mut Vec<SlangcBinding>,
     path: &str,
     var: &VarLayout,
     set: u32,
@@ -352,7 +396,7 @@ fn visit_var(
 
 /// A `ParameterBlock` is its own set, with an implicit uniform buffer first if it has plain data.
 fn visit_block(
-    out: &mut ShaderReflection,
+    out: &mut Vec<SlangcBinding>,
     param: &VarLayout,
     set: u32,
 ) -> Result<(), UnsupportedType> {
@@ -391,7 +435,7 @@ fn visit_block(
 }
 
 fn emit(
-    out: &mut ShaderReflection,
+    out: &mut Vec<SlangcBinding>,
     path: &str,
     set: u32,
     binding: u32,
@@ -417,29 +461,28 @@ fn emit(
         (ty, None)
     };
 
-    out.bindings.push(Binding {
+    out.push(SlangcBinding {
         name: path.to_owned(),
-        set,
-        binding,
+        slot: (set, binding),
         count,
         kind: binding_kind(path, ty)?,
         attributes: attributes.iter().map(Attribute::from).collect(),
-        flags: BindingFlags::empty(),
+        is_global: false,
     });
     Ok(())
 }
 
-fn binding_kind(path: &str, ty: &TypeLayout) -> Result<BindingKind, UnsupportedType> {
+fn binding_kind(path: &str, ty: &TypeLayout) -> Result<SlangcBindingKind, UnsupportedType> {
     match ty.kind.as_str() {
-        "constantBuffer" => Ok(BindingKind::UniformBuffer),
-        "samplerState" => Ok(BindingKind::Sampler { comparison: false }),
+        "constantBuffer" => Ok(SlangcBindingKind::UniformBuffer),
+        "samplerState" => Ok(SlangcBindingKind::Sampler),
         "resource" if ty.combined => combined_kind(path, ty),
         "resource" => {
             let shape = ty.base_shape.as_deref().unwrap_or("");
             match shape {
                 "structuredBuffer" | "byteAddressBuffer" => {
                     let read_only = matches!(ty.access.as_deref(), None | Some("read"));
-                    Ok(BindingKind::StorageBuffer { read_only })
+                    Ok(SlangcBindingKind::StorageBuffer { read_only })
                 }
                 "texture1D" | "texture2D" | "texture3D" | "textureCube" => {
                     texture_kind(path, shape, ty)
@@ -451,14 +494,14 @@ fn binding_kind(path: &str, ty: &TypeLayout) -> Result<BindingKind, UnsupportedT
     }
 }
 
-fn combined_kind(path: &str, ty: &TypeLayout) -> Result<BindingKind, UnsupportedType> {
+fn combined_kind(path: &str, ty: &TypeLayout) -> Result<SlangcBindingKind, UnsupportedType> {
     let shape = ty.base_shape.as_deref().unwrap_or("");
     match texture_kind(path, shape, ty)? {
-        BindingKind::Texture {
+        SlangcBindingKind::Texture {
             dimension,
             sample_type,
             multisampled,
-        } => Ok(BindingKind::CombinedImageSampler {
+        } => Ok(SlangcBindingKind::CombinedImageSampler {
             dimension,
             sample_type,
             multisampled,
@@ -467,7 +510,11 @@ fn combined_kind(path: &str, ty: &TypeLayout) -> Result<BindingKind, Unsupported
     }
 }
 
-fn texture_kind(path: &str, shape: &str, ty: &TypeLayout) -> Result<BindingKind, UnsupportedType> {
+fn texture_kind(
+    path: &str,
+    shape: &str,
+    ty: &TypeLayout,
+) -> Result<SlangcBindingKind, UnsupportedType> {
     use TextureDimension as Dim;
 
     let dimension = match (shape, ty.array) {
@@ -485,11 +532,7 @@ fn texture_kind(path: &str, shape: &str, ty: &TypeLayout) -> Result<BindingKind,
 
     // any access qualifier means a read-write texture, plain textures don't have one
     if ty.access.is_some() {
-        return Ok(BindingKind::StorageTexture {
-            dimension,
-            format: None,
-            access: StorageAccess::ReadWrite,
-        });
+        return Ok(SlangcBindingKind::StorageTexture { dimension });
     }
 
     let sample_type = match scalar_type(ty.result_type.as_deref()) {
@@ -500,7 +543,7 @@ fn texture_kind(path: &str, shape: &str, ty: &TypeLayout) -> Result<BindingKind,
             filterable: !ty.multisample,
         },
     };
-    Ok(BindingKind::Texture {
+    Ok(SlangcBindingKind::Texture {
         dimension,
         sample_type,
         multisampled: ty.multisample,
@@ -588,19 +631,32 @@ fn vertex_format(name: &str, ty: &TypeLayout) -> Result<VertexFormat, Unsupporte
 mod tests {
     use super::*;
 
-    fn load(json: &str) -> ShaderReflection {
-        parse(json).unwrap().flatten().unwrap()
+    fn load(json: &str) -> SlangcInfo {
+        parse_slangc_metadata(json).unwrap()
     }
 
-    fn binding<'a>(module: &'a ShaderReflection, name: &str) -> &'a Binding {
-        module
-            .bindings
+    fn binding<'a>(info: &'a SlangcInfo, name: &str) -> &'a SlangcBinding {
+        info.bindings
             .iter()
             .find(|b| b.name == name)
             .unwrap_or_else(|| panic!("no binding named {name}"))
     }
 
-    fn one_param(json: &str) -> ShaderReflection {
+    /// The push constant block of an entry point, if it has one.
+    fn push_constants<'a>(info: &'a SlangcInfo, entry: &str) -> Option<&'a PushConstantBlock> {
+        info.entry_points
+            .iter()
+            .find(|e| e.name == entry)
+            .unwrap_or_else(|| panic!("no entry point named {entry}"))
+            .push_constants
+            .as_ref()
+    }
+
+    fn block<'a>(info: &'a SlangcInfo, entry: &str) -> &'a PushConstantBlock {
+        push_constants(info, entry).unwrap_or_else(|| panic!("{entry} has no push constants"))
+    }
+
+    fn one_param(json: &str) -> SlangcInfo {
         load(&format!(r#"{{ "parameters": [ {json} ] }}"#))
     }
 
@@ -613,7 +669,7 @@ mod tests {
         );
         let textures = binding(&module, "textures");
         assert_eq!(textures.count, NonZeroU32::new(4));
-        assert!(matches!(textures.kind, BindingKind::Texture { .. }));
+        assert!(matches!(textures.kind, SlangcBindingKind::Texture { .. }));
     }
 
     #[test]
@@ -627,7 +683,7 @@ mod tests {
         assert_eq!(t.count, NonZeroU32::new(2));
         assert_eq!(
             t.kind,
-            BindingKind::CombinedImageSampler {
+            SlangcBindingKind::CombinedImageSampler {
                 dimension: TextureDimension::D2Array,
                 sample_type: SampleType::Float { filterable: true },
                 multisampled: false,
@@ -657,7 +713,7 @@ mod tests {
                       "type": {{ "kind": "resource", {shape} }} }}"#
             ));
             match binding(&module, "t").kind {
-                BindingKind::Texture {
+                SlangcBindingKind::Texture {
                     dimension: got,
                     multisampled: ms,
                     sample_type,
@@ -684,7 +740,7 @@ mod tests {
         );
         assert!(matches!(
             binding(&module, "t").kind,
-            BindingKind::Texture {
+            SlangcBindingKind::Texture {
                 sample_type: SampleType::Uint,
                 ..
             }
@@ -705,18 +761,9 @@ mod tests {
                       "type": { "kind": "scalar", "scalarType": "float32" } } ] }
             ] }"#,
         );
-        assert_eq!(module.max_push_constant_size(), 24);
-        assert_eq!(
-            module.entry_points["cs"]
-                .push_constants
-                .as_ref()
-                .unwrap()
-                .size,
-            24
-        );
-        assert!(module.entry_points["vs"].push_constants.is_none());
         // 4 bytes at 0, then 6 at 16, rounded out to 4
-        assert_eq!(module.push_constant_ranges()[&ShaderStage::Compute], 0..24);
+        assert_eq!(block(&module, "cs").size, 24);
+        assert!(push_constants(&module, "vs").is_none());
     }
 
     fn attr(name: &str) -> String {
@@ -795,9 +842,8 @@ mod tests {
     }
 
     /// `(path, offset, size, attributes)` of the entry point's fields.
-    fn fields(module: &ShaderReflection, entry: &str) -> Vec<(String, u32, u32, Vec<String>)> {
-        let block = module.entry_points[entry].push_constants.as_ref().unwrap();
-        block
+    fn fields(module: &SlangcInfo, entry: &str) -> Vec<(String, u32, u32, Vec<String>)> {
+        block(module, entry)
             .fields
             .iter()
             .map(|f| {
@@ -888,11 +934,10 @@ mod tests {
         // the json alone gives every entry point the global block
         for name in ["one", "two"] {
             assert_eq!(fields(&module, name), expected, "{name}");
-            let block = module.entry_points[name].push_constants.as_ref().unwrap();
+            let block = block(&module, name);
             assert_eq!(block.size, 56);
             assert_eq!(attribute_arguments(&block.attributes), ["block"]);
         }
-        assert_eq!(module.max_push_constant_size(), 56);
     }
 
     #[test]
@@ -975,7 +1020,7 @@ mod tests {
             fields(&module, "two"),
             [field("other.ptr", 0, 8, &["other.ptr"])]
         );
-        let block = |name: &str| module.entry_points[name].push_constants.as_ref().unwrap();
+        let block = |name| block(&module, name);
         assert_eq!((block("one").size, block("two").size), (44, 8));
         // the struct declarations' attributes, not the fields' ones
         assert_eq!(attribute_arguments(&block("one").attributes), ["Args"]);
@@ -984,7 +1029,6 @@ mod tests {
             ["Args"]
         );
         assert_eq!(attribute_arguments(&block("two").attributes), ["Other"]);
-        assert_eq!(module.max_push_constant_size(), 44);
     }
 
     #[test]
@@ -1004,7 +1048,7 @@ mod tests {
                 ]
             )
         ));
-        let block = module.entry_points["cs"].push_constants.as_ref().unwrap();
+        let block = block(&module, "cs");
         assert_eq!(attribute_arguments(&block.attributes), ["A", "shared", "B"]);
         assert_eq!(block.fields.len(), 3);
     }
@@ -1057,10 +1101,7 @@ mod tests {
     #[test]
     fn no_push_constants_means_no_blocks() {
         let module = load(&format!(r#"{{ "entryPoints": [{}] }}"#, entry("cs", &[])));
-        assert!(module.entry_points["cs"].push_constants.is_none());
-        assert_eq!(module.max_push_constant_size(), 0);
-        assert!(module.push_constant_stages().is_empty());
-        assert!(module.push_constant_ranges().is_empty());
+        assert!(push_constants(&module, "cs").is_none());
     }
 
     #[test]
@@ -1083,8 +1124,8 @@ mod tests {
                 r#"{{ "parameters": [ {{ "name": "bad", "binding": {{ "kind": "descriptorTableSlot", "index": 0 }},
                                           "type": {{ {ty} }} }} ] }}"#
             );
-            match parse(&json).unwrap().flatten() {
-                Err(UnsupportedType { name, detail: d }) => {
+            match parse_slangc_metadata(&json) {
+                Err(ReflectionError::Unsupported(UnsupportedType { name, detail: d })) => {
                     assert_eq!(name, "bad");
                     assert!(d.contains(detail), "{d}");
                 }
