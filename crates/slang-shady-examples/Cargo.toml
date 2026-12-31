@@ -18,3 +18,7 @@ path = "src/classic_bindings.rs"
 [[bin]]
 name = "descriptor_handles"
 path = "src/descriptor_handles.rs"
+
+[[bin]]
+name = "descriptor_handles_wgpu"
+path = "src/descriptor_handles_wgpu.rs"

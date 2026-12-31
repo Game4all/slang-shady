@@ -133,10 +133,13 @@ With this not a single hardcoded binding set and binding in the horizon! (At the
 
 ## Examples
 
+The following examples aim to provide a little bit of documentation as to how to use this library:
+
 | Example | What it reflects |
 | ------- | ---------------- |
 | [`classic_bindings`](crates/slang-shady-examples/src/classic_bindings.rs) | Bindings allocated by slangc, a `ParameterBlock` and user attributes |
 | [`descriptor_handles`](crates/slang-shady-examples/src/descriptor_handles.rs) | `DescriptorHandle`s, buffer pointers and push constants |
+| [`descriptor_handles_wgpu`](crates/slang-shady-examples/src/descriptor_handles_wgpu.rs) | The same, with non-aliased descriptor heaps that wgpu can express |
 
 Run one with `cargo run -p slang-shady-examples --bin <name>`.
 

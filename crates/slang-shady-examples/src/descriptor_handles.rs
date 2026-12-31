@@ -68,6 +68,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "In this example all the descriptor sets are created by slangc to serve as descriptor arrays (hence why they all have a BindingFlags::BINDLESS_HANDLE_SLOT flag)"
     );
+    println!(
+        "Bindings may also alias to the same binding slot, so each aliasing binding has a BindingFlags::ALIASED_SLOT flag"
+    );
     for &((set, binding), ref kinds) in &heaps {
         // A heap is an unbounded array, so reflection has no length for it (`None`): the application
         // picks the capacity, and gives it as the descriptorCount.
