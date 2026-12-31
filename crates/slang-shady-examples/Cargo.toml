@@ -1,0 +1,20 @@
+[package]
+name = "slang-shady-examples"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+slang-shady = { workspace = true }
+
+[build-dependencies]
+build-rs = { workspace = true }
+slang-shady-build = { workspace = true }
+
+[[bin]]
+name = "classic_bindings"
+path = "src/classic_bindings.rs"
+
+[[bin]]
+name = "descriptor_handles"
+path = "src/descriptor_handles.rs"

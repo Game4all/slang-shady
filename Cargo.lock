@@ -259,6 +259,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "slang-shady-examples"
+version = "0.2.0"
+dependencies = [
+ "build-rs",
+ "slang-shady",
+ "slang-shady-build",
+]
+
+[[package]]
 name = "slang-shady-tests"
 version = "0.2.0"
 dependencies = [

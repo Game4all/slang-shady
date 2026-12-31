@@ -11,9 +11,12 @@ This crate (or rather two crates) aim to provide a simple to use shader reflecti
 
 The crate output is API-neutral data that you can map to `wgpu`, Vulkan (through `ash-rs`, `vulkanalia`, or maybe your own binding, who knows) and the types are serializable so you can combine them with the compiled SPIR-V to turn them into nice shader assets with reflection info built-in
 
+
 ## Installation
 
 Requires `slangc` **2026.16 or newer**, which ships with recent Vulkan SDKs or can be downloaded from the [Slang releases](https://github.com/shader-slang/slang/releases).
+
+In your `Cargo.toml`, add the following:
 
 ```toml
 [dependencies]
@@ -41,7 +44,7 @@ fn main() {
     let slangc = SlangCompile::new()
         .flags(WGPU_SPIRV_FLAGS) // or VULKAN_SPIRV_FLAGS for a Vulkan renderer
         .add_include("shaders/lib");
-
+    
     if let Err(err) = slangc.compile(
         "shaders/fill.slang".as_ref(),
         &out_dir.join("fill.spv"),
@@ -128,7 +131,16 @@ for binding in &reflection.bindings {
 
 With this not a single hardcoded binding set and binding in the horizon! (At the expense of spending a lil more time automating the bind group creation).
 
-### Converting types to your graphics API
+## Examples
+
+| Example | What it reflects |
+| ------- | ---------------- |
+| [`classic_bindings`](crates/slang-shady-examples/src/classic_bindings.rs) | Bindings allocated by slangc, a `ParameterBlock` and user attributes |
+| [`descriptor_handles`](crates/slang-shady-examples/src/descriptor_handles.rs) | `DescriptorHandle`s, buffer pointers and push constants |
+
+Run one with `cargo run -p slang-shady-examples --bin <name>`.
+
+## Converting types to your graphics API
 
 The `slang-shady` crate has additional optional mutually exclusive features to enable graphics API-specific conversion traits.
 
