@@ -17,7 +17,7 @@
 
 use std::error::Error;
 
-use slang_shady::{AttributeArg, ShaderReflection, Slot, types::ShaderStage};
+use slang_shady::{AttributeArgument, ShaderReflection, Slot, types::ShaderStage};
 
 /// In pipeline order, to print them the same way on every run.
 const STAGES: [ShaderStage; 3] = [
@@ -60,14 +60,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("    {:?}, flags={:?}", binding.kind, binding.flags);
 
         // fetch the attributes on each binding, they tell the application what to put in the slot
-        let attribute = if let Some(name) = binding.string_attribute("Resource") {
+        let attribute = if let Some(resource) = binding.attribute("Resource") {
+            let [AttributeArgument::String(name)] = &resource.arguments[..] else {
+                return Err(format!(
+                    "`{}` has a [Resource] attribute with weird argument types",
+                    binding.name
+                )
+                .into());
+            };
             format!("[Resource(\"{name}\")]")
         } else if let Some(config) = binding.attribute("SamplerConfig") {
             // an attribute can have several arguments, of different types
             let [
-                AttributeArg::String(filter),
-                AttributeArg::String(address_mode),
-                AttributeArg::Int(anisotropy),
+                AttributeArgument::String(filter),
+                AttributeArgument::String(address_mode),
+                AttributeArgument::Int(anisotropy),
             ] = &config.arguments[..]
             else {
                 return Err(format!("`{}` has a malformed [SamplerConfig]", binding.name).into());

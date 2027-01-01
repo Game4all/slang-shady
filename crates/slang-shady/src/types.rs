@@ -31,12 +31,13 @@ pub enum TextureDimension {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Attribute {
     pub name: String,
-    pub arguments: Vec<AttributeArg>,
+    pub arguments: Vec<AttributeArgument>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum AttributeArg {
+/// One of the arguments passed to an Attribute.
+pub enum AttributeArgument {
     Int(i64),
     Float(f64),
     String(String),
@@ -258,16 +259,9 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// A user-defined attribute by its name, see [`Attribute::name`].
     pub fn attribute(&self, name: &str) -> Option<&Attribute> {
         self.attributes.iter().find(|a| a.name == name)
-    }
-
-    /// The first string argument of an attribute.
-    pub fn string_attribute(&self, name: &str) -> Option<&str> {
-        match self.attribute(name)?.arguments.first()? {
-            AttributeArg::String(value) => Some(value),
-            _ => None,
-        }
     }
 
     pub fn slot(&self) -> Slot {
@@ -317,6 +311,11 @@ pub struct PushConstantBlock {
 }
 
 impl PushConstantBlock {
+    /// A user-defined attribute by its name, see [`Attribute::name`].
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attributes.iter().find(|a| a.name == name)
+    }
+
     /// The bytes the fields cover, from the first one's start to the last one's end, rounded out
     /// to multiples of 4. The whole block if it lists no field.
     pub fn used_range(&self) -> Range<u32> {
@@ -352,16 +351,9 @@ pub struct PushConstantField {
 }
 
 impl PushConstantField {
+    /// A user-defined attribute by its name, see [`Attribute::name`].
     pub fn attribute(&self, name: &str) -> Option<&Attribute> {
         self.attributes.iter().find(|a| a.name == name)
-    }
-
-    /// The first string argument of an attribute.
-    pub fn string_attribute(&self, name: &str) -> Option<&str> {
-        match self.attribute(name)?.arguments.first()? {
-            AttributeArg::String(value) => Some(value),
-            _ => None,
-        }
     }
 }
 

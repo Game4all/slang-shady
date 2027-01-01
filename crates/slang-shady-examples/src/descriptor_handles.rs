@@ -20,7 +20,9 @@
 
 use std::{collections::HashMap, error::Error};
 
-use slang_shady::{Binding, BindingFlags, ShaderReflection, Slot, types::ShaderStage};
+use slang_shady::{
+    AttributeArgument, Binding, BindingFlags, ShaderReflection, Slot, types::ShaderStage,
+};
 
 /// In pipeline order, to print them the same way on every run.
 const STAGES: [ShaderStage; 3] = [
@@ -101,12 +103,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     // A renderer would write every value at `field.offset`, so no offset is hardcoded.
     for field in &push_constant_block.fields {
         // fetch the attributes on each field and print whether it's a resource or a push constant
-        let attribute = match (
-            field.string_attribute("Resource"),
-            field.string_attribute("PushConstant"),
-        ) {
-            (Some(name), _) => format!("[Resource(\"{name}\")]"),
-            (_, Some(name)) => format!("[PushConstant(\"{name}\")]"),
+        let attribute = match (field.attribute("Resource"), field.attribute("PushConstant")) {
+            (Some(attribute), _) | (_, Some(attribute)) => {
+                let [AttributeArgument::String(name)] = &attribute.arguments[..] else {
+                    return Err(format!(
+                        "`{}` has a malformed [{}] attribute with weird argument types",
+                        field.name, attribute.name
+                    )
+                    .into());
+                };
+                format!("[{}(\"{name}\")]", attribute.name)
+            }
             _ => {
                 return Err(
                     format!("`{}` has neither [Resource] nor [PushConstant]", field.name).into(),

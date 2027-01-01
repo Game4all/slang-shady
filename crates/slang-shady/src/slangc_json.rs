@@ -8,8 +8,8 @@ use serde::Deserialize;
 use crate::{
     error::{ReflectionError, UnsupportedType},
     types::{
-        Attribute, AttributeArg, PushConstantBlock, PushConstantField, SampleType, ShaderStage,
-        Slot, TextureDimension, VertexFormat, VertexInput,
+        Attribute, AttributeArgument, PushConstantBlock, PushConstantField, SampleType,
+        ShaderStage, Slot, TextureDimension, VertexFormat, VertexInput,
     },
 };
 
@@ -127,9 +127,9 @@ impl From<&AttributeJson> for Attribute {
                 .arguments
                 .iter()
                 .map(|arg| match arg {
-                    AttributeArgJson::Int(v) => AttributeArg::Int(*v),
-                    AttributeArgJson::Float(v) => AttributeArg::Float(*v),
-                    AttributeArgJson::String(v) => AttributeArg::String(v.clone()),
+                    AttributeArgJson::Int(v) => AttributeArgument::Int(*v),
+                    AttributeArgJson::Float(v) => AttributeArgument::Float(*v),
+                    AttributeArgJson::String(v) => AttributeArgument::String(v.clone()),
                 })
                 .collect(),
         }
@@ -936,7 +936,7 @@ mod tests {
                     .attributes
                     .iter()
                     .map(|a| match &a.arguments[..] {
-                        [AttributeArg::String(name)] => name.clone(),
+                        [AttributeArgument::String(name)] => name.clone(),
                         other => panic!("unexpected arguments {other:?}"),
                     })
                     .collect();
@@ -950,7 +950,7 @@ mod tests {
         attributes
             .iter()
             .map(|a| match &a.arguments[..] {
-                [AttributeArg::String(name)] => name.clone(),
+                [AttributeArgument::String(name)] => name.clone(),
                 other => panic!("unexpected arguments {other:?}"),
             })
             .collect()

@@ -123,7 +123,9 @@ struct Params { float4 a; };
 
 ```rust
 for binding in &reflection.bindings {
-    if let Some(resource) = binding.string_attribute("PipelineGlobalResource") {
+    if let Some(attribute) = binding.attribute("PipelineGlobalResource")
+        && let [AttributeArg::String(resource)] = &attribute.arguments[..]
+    {
         // bind your "params" resource at binding.slot()
     }
 }

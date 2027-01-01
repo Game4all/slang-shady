@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use slang_shady::{
-    BINDLESS_HEAP_BINDING_NAME, Binding, BindingFlags, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME,
-    PushConstantBlock, ShaderReflection, Slot,
+    AttributeArgument, BINDLESS_HEAP_BINDING_NAME, Binding, BindingFlags,
+    GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, PushConstantBlock, ShaderReflection, Slot,
     types::{
         BindingKind, SampleType, ShaderStage, StorageAccess, StorageFormat, TextureDimension,
         VertexFormat,
@@ -196,29 +196,23 @@ fn optimized_out_loose_globals_have_no_binding() {
 
 #[test]
 fn user_attributes_end_up_on_their_bindings() {
-    use slang_shady::AttributeArg;
-
     let module = testdata::reflect_shader_fixture("named");
-    let named = |name| binding(&module, name).string_attribute("PipelineGlobalResource");
-
-    assert_eq!(named("params"), Some("params"));
-    assert_eq!(named("particles"), Some("particles"));
-    assert_eq!(named("block.tex"), Some("block.tex"));
-    assert_eq!(named("plain"), None);
-    assert_eq!(named("block.samp"), None);
-    assert_eq!(
-        binding(&module, "params")
+    let arguments = |name| {
+        binding(&module, name)
             .attribute("PipelineGlobalResource")
-            .unwrap()
-            .arguments,
-        [AttributeArg::String("params".into())]
-    );
+            .map(|a| a.arguments.clone())
+    };
+    let string = |value: &str| Some(vec![AttributeArgument::String(value.into())]);
+
+    assert_eq!(arguments("params"), string("params"));
+    assert_eq!(arguments("particles"), string("particles"));
+    assert_eq!(arguments("block.tex"), string("block.tex"));
+    assert_eq!(arguments("plain"), None);
+    assert_eq!(arguments("block.samp"), None);
 }
 
 /// `(path, offset, size, attribute names)` of an entry point's push constants.
 fn push_fields(module: &ShaderReflection, entry: &str) -> Vec<(String, u32, u32, Vec<String>)> {
-    use slang_shady::AttributeArg;
-
     module.entry_points[entry]
         .push_constants
         .as_ref()
@@ -232,7 +226,7 @@ fn push_fields(module: &ShaderReflection, entry: &str) -> Vec<(String, u32, u32,
                 .map(|a| {
                     assert_eq!(a.name, "NeedsAttribute");
                     match &a.arguments[..] {
-                        [AttributeArg::String(name)] => name.clone(),
+                        [AttributeArgument::String(name)] => name.clone(),
                         other => panic!("unexpected arguments {other:?}"),
                     }
                 })
@@ -244,15 +238,13 @@ fn push_fields(module: &ShaderReflection, entry: &str) -> Vec<(String, u32, u32,
 
 /// The `BlockTag` argument of each of a block's attributes.
 fn block_tags(block: &PushConstantBlock) -> Vec<&str> {
-    use slang_shady::AttributeArg;
-
     block
         .attributes
         .iter()
         .map(|a| {
             assert_eq!(a.name, "BlockTag");
             match &a.arguments[..] {
-                [AttributeArg::String(name)] => name.as_str(),
+                [AttributeArgument::String(name)] => name.as_str(),
                 other => panic!("unexpected arguments {other:?}"),
             }
         })
@@ -300,9 +292,17 @@ fn vk_push_constant_fields_have_offsets_across_nested_structs() {
         block
             .field("push.middle.inner.verts")
             .unwrap()
-            .string_attribute("NeedsAttribute"),
-        Some("inner.verts")
+            .attribute("NeedsAttribute")
+            .unwrap()
+            .arguments,
+        [AttributeArgument::String("inner.verts".into())]
     );
+    assert_eq!(
+        block.attribute("BlockTag").unwrap().arguments,
+        [AttributeArgument::String("push".into())]
+    );
+    // it is on the variable, not on the block
+    assert!(block.attribute("NeedsAttribute").is_none());
 }
 
 #[test]
