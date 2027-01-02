@@ -49,13 +49,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Each binding is one entry of a descriptor set layout, and they are sorted by set then binding.
     println!("==== reflected descriptor sets ====");
     for binding in &reflection.bindings {
-        // `count` is the length of a resource array, `None` for a single resource
         println!(
-            "  set={} binding={}, stages={:?}, length={:?}",
+            "  set={} binding={}, stages={:?}, cardinality={:?}",
             binding.set,
             binding.binding,
             stages_using(&reflection, binding.slot()),
-            binding.count,
+            binding.cardinality,
         );
         println!("    {:?}, flags={:?}", binding.kind, binding.flags);
 

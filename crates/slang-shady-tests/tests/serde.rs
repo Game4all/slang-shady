@@ -8,6 +8,7 @@ fn reflection_round_trips_through_json() {
     // between them: every binding flag, attributes, push constant fields and vertex inputs
     for name in [
         "bindless",
+        "descriptor_arrays",
         "fill",
         "flags",
         "named",
@@ -27,8 +28,8 @@ fn assert_round_trip(fixture: &str) {
     assert_eq!(restored.bindings.len(), original.bindings.len());
     for (a, b) in original.bindings.iter().zip(&restored.bindings) {
         assert_eq!(
-            (&a.name, a.slot(), a.count, a.kind),
-            (&b.name, b.slot(), b.count, b.kind)
+            (&a.name, a.slot(), a.cardinality, a.kind),
+            (&b.name, b.slot(), b.cardinality, b.kind)
         );
         assert_eq!(a.attributes, b.attributes);
         assert_eq!(a.flags, b.flags);

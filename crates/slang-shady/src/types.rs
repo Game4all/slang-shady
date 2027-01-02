@@ -56,6 +56,19 @@ pub enum SampleType {
     Uint,
 }
 
+/// How many descriptors a binding holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum BindingCardinality {
+    /// A unique, single resource.
+    Single,
+    /// An array of a fixed length, like `Texture2D textures[4]`. `textures[1]` is `Bounded(1)`.
+    Bounded(NonZeroU32),
+    /// An array without a length, like `Texture2D textures[]` or a bindless heap.
+    /// The application must either picks its max capacity or if the graphics API supports having no bounds, keep it no bounds.
+    Unbounded,
+}
+
 /// The kind of resource behind a binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -191,6 +204,7 @@ bitflags::bitflags! {
         const GLOBAL_RESOURCE = 1 << 1;
         /// The binding is a heap (or an unbounded descriptor array if you prefer) that slangc creates implicitly for `DescriptorHandle`s.
         /// The handles are indices into one of those heaps to index them.
+        /// Those bindings always have an [`BindingCardinality::Unbounded`] cardinality.
         ///
         /// A slang bindless heap has [`BINDLESS_HEAP_BINDING_NAME`] as a binding name and
         /// may also have multiple binding aliases on the same slot which also share the same flag and the [`BindingFlags::ALIASED_BINDING`] binding flag.
@@ -248,8 +262,8 @@ pub struct Binding {
     pub set: u32,
     /// Binding number in the set.
     pub binding: u32,
-    /// Length for a resource array. `None` for a single resource.
-    pub count: Option<NonZeroU32>,
+    /// How many descriptors the binding holds.
+    pub cardinality: BindingCardinality,
     /// Type of the binding.
     pub kind: BindingKind,
     /// User-defined attributes on the binding declaration.
@@ -366,7 +380,7 @@ impl EntryPoint {
 
 /// The reflection of a shader.
 /// It exposes:
-/// - Resource bindings, with their slot, kind, array length, user attributes and flags, including
+/// - Resource bindings, with their slot, kind, cardinality, user attributes and flags, including
 ///   the loose globals buffer and the bindless heaps.
 /// - Entry points, with their stage, workgroup size, vertex inputs and used binding slots.
 /// - Push constant blocks of the entry points, with their size, fields and user attributes.

@@ -3,13 +3,6 @@
 
 import shared;
 
-// By default, slangc puts all textures types and buffers types in the same binding slot because Vulkan allows doing that, but wgpu does not.
-// That override with `BindlessDescriptorOptions.None` basically instructs slangc to give each descriptor kind its own binding.
-export T getDescriptorFromHandle<T>(DescriptorHandle<T> handle) where T : IOpaqueDescriptor
-{
-    return defaultGetDescriptorFromHandle(handle, BindlessDescriptorOptions.None);
-}
-
 struct Camera
 {
     float4x4 viewProjection;
@@ -23,26 +16,49 @@ struct Light
     float4 color;
 };
 
+// By default, slangc puts all textures types and buffers types in the same binding slot because Vulkan allows doing that, but wgpu does not.
+// That override with `BindlessDescriptorOptions.None` basically instructs slangc to give each descriptor kind its own binding.
+export T getDescriptorFromHandle<T>(DescriptorHandle<T> handle)
+    where T : IOpaqueDescriptor
+{
+    return defaultGetDescriptorFromHandle(handle, BindlessDescriptorOptions.None);
+}
+
 /// The push constant block, that contains a mix of descriptor handles (essentially indices to the
 /// descriptor array of the concerned kind) and good ol' push constants.
 struct Push
 {
     // handles (indices essentially) to the descriptor array of the concerned resource type
-    [Resource("camera")] DescriptorHandle<ConstantBuffer<Camera>> camera;
-    [Resource("lights")] DescriptorHandle<StructuredBuffer<Light>> lights;
-    [Resource("albedo")] DescriptorHandle<Texture2D> albedo;
-    [Resource("normal")] DescriptorHandle<Texture2D> normalMap;
+    // a storage buffer: wgpu doesn't allow arrays of uniform buffers
+    [Resource("camera")]
+    DescriptorHandle<StructuredBuffer<Camera>> camera;
+    [Resource("lights")]
+    DescriptorHandle<StructuredBuffer<Light>> lights;
+    // written by the fragment shader
+    [Resource("fragment_count")]
+    DescriptorHandle<RWStructuredBuffer<uint>> fragmentCount;
+    [Resource("albedo")]
+    DescriptorHandle<Texture2D> albedo;
+    [Resource("normal")]
+    DescriptorHandle<Texture2D> normalMap;
     // an equirectangular or otherwise flattened sky: a cube would be a second kind of texture
-    [Resource("sky")] DescriptorHandle<Texture2D> sky;
-    [Resource("shadow_map")] DescriptorHandle<Texture2D> shadowMap;
+    [Resource("sky")]
+    DescriptorHandle<Texture2D> sky;
+    [Resource("shadow_map")]
+    DescriptorHandle<Texture2D> shadowMap;
     // wgpu has no combined image samplers, so this is sampled with `linearSampler`
-    [Resource("brdf_lut")] DescriptorHandle<Texture2D> brdfLut;
-    [Resource("linear")] DescriptorHandle<SamplerState> linearSampler;
+    [Resource("brdf_lut")]
+    DescriptorHandle<Texture2D> brdfLut;
+    [Resource("linear")]
+    DescriptorHandle<SamplerState> linearSampler;
 
     // regular push constant data
-    [PushConstant("tint")] float4 tint;
-    [PushConstant("time")] float time;
-    [PushConstant("light_count")] uint lightCount;
+    [PushConstant("tint")]
+    float4 tint;
+    [PushConstant("time")]
+    float time;
+    [PushConstant("light_count")]
+    uint lightCount;
 };
 
 struct VertexIn
@@ -64,16 +80,20 @@ struct VertexOut
 VertexOut vsMain(VertexIn input, uniform Push push)
 {
     VertexOut output;
-    output.position = mul(push.camera.viewProjection, float4(input.position, 1.0));
+    Camera camera = push.camera[0];
+    output.position = mul(camera.viewProjection, float4(input.position, 1.0));
     output.normal = input.normal;
     output.uv = input.uv;
-    output.shadowPosition = mul(push.camera.shadowViewProjection, float4(input.position, 1.0));
+    output.shadowPosition = mul(camera.shadowViewProjection, float4(input.position, 1.0));
     return output;
 }
 
 [shader("fragment")]
 float4 fsMain(VertexOut input, uniform Push push) : SV_Target
 {
+    // counts the shaded fragments
+    InterlockedAdd(push.fragmentCount[0], 1);
+
     float3 bump = push.normalMap.Sample(push.linearSampler, input.uv).xyz * 2.0 - 1.0;
     float3 normal = normalize(input.normal + bump);
 

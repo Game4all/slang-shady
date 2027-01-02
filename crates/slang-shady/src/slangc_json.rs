@@ -8,8 +8,8 @@ use serde::Deserialize;
 use crate::{
     error::{ReflectionError, UnsupportedType},
     types::{
-        Attribute, AttributeArgument, PushConstantBlock, PushConstantField, SampleType,
-        ShaderStage, Slot, TextureDimension, VertexFormat, VertexInput,
+        Attribute, AttributeArgument, BindingCardinality, PushConstantBlock, PushConstantField,
+        SampleType, ShaderStage, Slot, TextureDimension, VertexFormat, VertexInput,
     },
 };
 
@@ -31,7 +31,7 @@ pub(crate) struct SlangcInfo {
 pub(crate) struct SlangcBinding {
     pub name: String,
     pub slot: Slot,
-    pub count: Option<NonZeroU32>,
+    pub cardinality: BindingCardinality,
     pub kind: SlangcBindingKind,
     pub attributes: Vec<Attribute>,
     /// Declared at global scope, outside of a parameter block.
@@ -475,29 +475,33 @@ fn emit(
     ty: &TypeLayout,
     attributes: &[AttributeJson],
 ) -> Result<(), UnsupportedType> {
-    let (ty, count) = if ty.kind == "array" {
-        let count = match ty.element_count {
-            Some(0) | None => {
-                return Err(build_unsupported(path, "unbounded resource arrays"));
-            }
-            Some(count) => count,
+    let (ty, cardinality) = if ty.kind == "array" {
+        let Some(count) = ty.element_count else {
+            return Err(build_unsupported(path, "array without an element count"));
         };
+
+        // slangc writes an array without a length as one of 0 elements
+        let cardinality = NonZeroU32::new(count)
+            .map_or(BindingCardinality::Unbounded, BindingCardinality::Bounded);
+
         let element = ty
             .element_type
             .as_deref()
             .ok_or_else(|| build_unsupported(path, "array without an element type"))?;
+
         if element.kind == "array" {
             return Err(build_unsupported(path, "arrays of arrays"));
         }
-        (element, NonZeroU32::new(count))
+
+        (element, cardinality)
     } else {
-        (ty, None)
+        (ty, BindingCardinality::Single)
     };
 
     out.push(SlangcBinding {
         name: path.to_owned(),
         slot: (set, binding),
-        count,
+        cardinality,
         kind: binding_kind(path, ty)?,
         attributes: attributes.iter().map(Attribute::from).collect(),
         is_global: false,
@@ -746,15 +750,32 @@ mod tests {
     }
 
     #[test]
-    fn resource_arrays_carry_their_count() {
+    fn resource_arrays_carry_their_cardinality() {
         let module = one_param(
             r#"{ "name": "textures", "binding": { "kind": "descriptorTableSlot", "index": 2 },
                  "type": { "kind": "array", "elementCount": 4,
                            "elementType": { "kind": "resource", "baseShape": "texture2D" } } }"#,
         );
         let textures = binding(&module, "textures");
-        assert_eq!(textures.count, NonZeroU32::new(4));
+        assert_eq!(textures.cardinality, bounded(4));
         assert!(matches!(textures.kind, SlangcBindingKind::Texture { .. }));
+    }
+
+    fn bounded(count: u32) -> BindingCardinality {
+        BindingCardinality::Bounded(NonZeroU32::new(count).unwrap())
+    }
+
+    #[test]
+    fn arrays_of_zero_elements_are_unbounded() {
+        let module = one_param(
+            r#"{ "name": "textures", "binding": { "kind": "descriptorTableSlot", "index": 0 },
+                 "type": { "kind": "array", "elementCount": 0,
+                           "elementType": { "kind": "resource", "baseShape": "texture2D" } } }"#,
+        );
+        assert_eq!(
+            binding(&module, "textures").cardinality,
+            BindingCardinality::Unbounded
+        );
     }
 
     #[test]
@@ -765,7 +786,7 @@ mod tests {
                      { "kind": "resource", "baseShape": "texture2D", "array": true, "combined": true } } }"#,
         );
         let t = binding(&module, "t");
-        assert_eq!(t.count, NonZeroU32::new(2));
+        assert_eq!(t.cardinality, bounded(2));
         assert_eq!(
             t.kind,
             SlangcBindingKind::CombinedImageSampler {
@@ -1201,8 +1222,8 @@ mod tests {
                 "textureBuffer",
             ),
             (
-                r#""kind": "array", "elementCount": 0, "elementType": { "kind": "samplerState" }"#,
-                "unbounded",
+                r#""kind": "array", "elementType": { "kind": "samplerState" }"#,
+                "without an element count",
             ),
         ] {
             let json = format!(

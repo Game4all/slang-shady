@@ -1,13 +1,13 @@
 //! `wgpu-types` values, the same types `wgpu` re-exports.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, num::NonZeroU32};
 
 use wgpu_types as w;
 
 use super::{ToFormat, ToStageFlags, ToViewDimension, TryToBindingType};
 use crate::types::{
-    Binding, BindingFlags, BindingKind, SampleType, ShaderStage, StorageAccess, StorageFormat,
-    TextureDimension, VertexFormat,
+    Binding, BindingCardinality, BindingFlags, BindingKind, SampleType, ShaderStage, StorageAccess,
+    StorageFormat, TextureDimension, VertexFormat,
 };
 
 /// What wgpu can't express.
@@ -20,6 +20,8 @@ pub enum WgpuConversionError {
          was optimized out"
     )]
     UnknownStorageFormat,
+    #[error("wgpu has no unbounded arrays, pass the capacity to give this one")]
+    UnboundedArray,
     #[error("wgpu doesn't support {0}")]
     UnsupportedFeature(&'static str),
 }
@@ -207,13 +209,15 @@ impl ToFormat for VertexFormat {
 ///
 /// ### Notes
 ///
-/// A [`BindingFlags::BINDLESS_HANDLE_SLOT`] binding is an unbounded array: set the entry's `count`
-/// yourself.
+/// wgpu has no unbounded arrays, so a [`BindingCardinality::Unbounded`] binding
+/// gets `unbounded_capacity` as its `count`. Check against wgpu device limits for max binding
+/// arrays size. If none is provided, it will throw an [`WgpuConversionError::UnboundedArray`] error.
 ///
 /// A [`BindingFlags::ALIASED_BINDING`] one is a [`WgpuConversionError::UnsupportedFeature`].
 pub fn layout_entry(
     binding: &Binding,
     visibility: w::ShaderStages,
+    unbounded_capacity: Option<NonZeroU32>,
 ) -> Result<w::BindGroupLayoutEntry, WgpuConversionError> {
     if binding.flags.contains(BindingFlags::ALIASED_BINDING) {
         return Err(WgpuConversionError::UnsupportedFeature(
@@ -221,10 +225,18 @@ pub fn layout_entry(
         ));
     }
 
+    let count = match binding.cardinality {
+        BindingCardinality::Single => None,
+        BindingCardinality::Bounded(count) => Some(count),
+        BindingCardinality::Unbounded => {
+            Some(unbounded_capacity.ok_or(WgpuConversionError::UnboundedArray)?)
+        }
+    };
+
     Ok(w::BindGroupLayoutEntry {
         binding: binding.binding,
         visibility,
         ty: binding.kind.try_to_binding_type()?,
-        count: binding.count,
+        count,
     })
 }

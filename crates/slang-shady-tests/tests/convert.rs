@@ -102,8 +102,8 @@ mod wgpu {
         ShaderReflection,
         convert::{ToFormat, ToStageFlags, TryToBindingType, WgpuConversionError, layout_entry},
         types::{
-            Binding, BindingFlags, BindingKind, ShaderStage, StorageAccess, StorageFormat,
-            TextureDimension, VertexFormat,
+            Binding, BindingCardinality, BindingFlags, BindingKind, ShaderStage, StorageAccess,
+            StorageFormat, TextureDimension, VertexFormat,
         },
     };
     use slang_shady_tests::reflect_shader_fixture as reflect;
@@ -113,7 +113,8 @@ mod wgpu {
         reflection: &ShaderReflection,
         name: &str,
     ) -> Result<w::BindGroupLayoutEntry, WgpuConversionError> {
-        layout_entry(reflection.binding(name).unwrap(), w::ShaderStages::COMPUTE)
+        let binding = reflection.binding(name).unwrap();
+        layout_entry(binding, w::ShaderStages::COMPUTE, None)
     }
 
     #[test]
@@ -170,7 +171,7 @@ mod wgpu {
             name: "target".into(),
             set: 0,
             binding: 0,
-            count: None,
+            cardinality: BindingCardinality::Single,
             kind: BindingKind::StorageTexture {
                 dimension: TextureDimension::D2,
                 format: None,
@@ -180,7 +181,7 @@ mod wgpu {
             flags: BindingFlags::empty(),
         };
         assert_eq!(
-            layout_entry(&unformatted, w::ShaderStages::COMPUTE),
+            layout_entry(&unformatted, w::ShaderStages::COMPUTE, None),
             Err(WgpuConversionError::UnknownStorageFormat)
         );
 
@@ -188,7 +189,7 @@ mod wgpu {
         let error = combined
             .bindings
             .iter()
-            .find_map(|binding| layout_entry(binding, w::ShaderStages::FRAGMENT).err());
+            .find_map(|binding| layout_entry(binding, w::ShaderStages::FRAGMENT, None).err());
         assert_eq!(error, Some(WgpuConversionError::CombinedImageSampler));
     }
 
@@ -203,30 +204,38 @@ mod wgpu {
         assert!(!aliased.is_empty());
         for binding in aliased {
             assert!(matches!(
-                layout_entry(binding, w::ShaderStages::COMPUTE),
+                layout_entry(binding, w::ShaderStages::COMPUTE, NonZeroU32::new(8)),
                 Err(WgpuConversionError::UnsupportedFeature(_))
             ));
         }
 
-        // a heap alone in its slot converts
+        // a heap alone in its slot converts, once it has a capacity
         let accel = reflect("bindless_accel");
-        assert!(entry(&accel, "__slang_resource_heap").is_ok());
+        let heap = accel.binding("__slang_resource_heap").unwrap();
+        let capacity = NonZeroU32::new(8);
+        let entry = layout_entry(heap, w::ShaderStages::COMPUTE, capacity).unwrap();
+        assert_eq!(entry.count, capacity);
     }
 
     #[test]
-    fn array_counts_carry_over() {
-        let binding = Binding {
-            name: "textures".into(),
-            set: 0,
-            binding: 3,
-            count: NonZeroU32::new(4),
-            kind: BindingKind::UniformBuffer,
-            attributes: vec![],
-            flags: BindingFlags::empty(),
+    fn the_cardinality_gives_the_count() {
+        let reflection = reflect("descriptor_arrays");
+        let count = |name, capacity| {
+            let binding = reflection.binding(name).unwrap();
+            layout_entry(binding, w::ShaderStages::COMPUTE, capacity).map(|entry| entry.count)
         };
-        let entry = layout_entry(&binding, w::ShaderStages::VERTEX).unwrap();
-        assert_eq!(entry.binding, 3);
-        assert_eq!(entry.count, NonZeroU32::new(4));
+        let capacity = NonZeroU32::new(16);
+
+        // only unbounded arrays take the capacity
+        for given in [None, capacity] {
+            assert_eq!(count("single", given), Ok(None));
+            assert_eq!(count("bounded", given), Ok(NonZeroU32::new(4)));
+        }
+        assert_eq!(count("unbounded", capacity), Ok(capacity));
+        assert_eq!(
+            count("unbounded", None),
+            Err(WgpuConversionError::UnboundedArray)
+        );
     }
 
     #[test]

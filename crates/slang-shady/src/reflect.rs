@@ -10,8 +10,9 @@ use crate::{
     slangc_json::{SlangcBinding, SlangcBindingKind, SlangcEntryPoint, SlangcInfo},
     spirv::{SpirvHeap, SpirvInfo, SpirvVariable, SpirvVariableKind},
     types::{
-        BINDLESS_HEAP_BINDING_NAME, Binding, BindingFlags, BindingKind, EntryPoint,
-        GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, SampleType, ShaderReflection, Slot, StorageAccess,
+        BINDLESS_HEAP_BINDING_NAME, Binding, BindingCardinality, BindingFlags, BindingKind,
+        EntryPoint, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, SampleType, ShaderReflection, Slot,
+        StorageAccess,
     },
 };
 
@@ -65,7 +66,8 @@ use crate::{
 /// The reflection json doesn't describe the descriptor arrays that slangc creates for `DescriptorHandle`s,
 /// they come straight from the SPIR-V as unbounded arrays named [`BINDLESS_HEAP_BINDING_NAME`].
 ///
-/// Each slot gets one binding per kind of resource in it, flagged with [`BindingFlags::BINDLESS_HANDLE_SLOT`].
+/// Each slot gets one [`BindingCardinality::Unbounded`] binding per kind of resource in it, flagged
+/// with [`BindingFlags::BINDLESS_HANDLE_SLOT`].
 ///
 /// A texture heap sampled both with and without depth comparison counts as two kinds. A resource with no [`BindingKind`],
 /// like a texel buffer, is a [`ReflectionError::Unsupported`].
@@ -230,7 +232,7 @@ fn reflect_binding(declared: SlangcBinding, found: Option<&SpirvVariable>) -> Bi
         name: declared.name,
         set: declared.slot.0,
         binding: declared.slot.1,
-        count: declared.count,
+        cardinality: declared.cardinality,
         kind,
         attributes: declared.attributes,
         flags,
@@ -265,7 +267,7 @@ fn reflect_bindless_heaps(heaps: &[SpirvHeap]) -> Result<Vec<Binding>, Unsupport
                 name: BINDLESS_HEAP_BINDING_NAME.into(),
                 set: heap.slot.0,
                 binding: heap.slot.1,
-                count: None,
+                cardinality: BindingCardinality::Unbounded,
                 kind,
                 attributes: Vec::new(),
                 flags: BindingFlags::BINDLESS_HANDLE_SLOT,
@@ -315,7 +317,7 @@ fn find_loose_globals(
         name: GLOBAL_LOOSE_UNIFORMS_BINDING_NAME.into(),
         set,
         binding,
-        count: None,
+        cardinality: BindingCardinality::Single,
         kind: BindingKind::UniformBuffer,
         attributes: Vec::new(),
         flags: BindingFlags::GLOBAL_LOOSE_UNIFORMS,
@@ -341,7 +343,7 @@ mod tests {
         SlangcBinding {
             name: name.into(),
             slot,
-            count: None,
+            cardinality: BindingCardinality::Single,
             kind,
             attributes: Vec::new(),
             is_global: false,

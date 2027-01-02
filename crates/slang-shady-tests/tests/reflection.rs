@@ -1,9 +1,9 @@
 //! What the shader reflection says about the testdata shaders: bindings, attributes, push constants and vertex inputs.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, num::NonZeroU32};
 
 use slang_shady::{
-    AttributeArgument, BINDLESS_HEAP_BINDING_NAME, Binding, BindingFlags,
+    AttributeArgument, BINDLESS_HEAP_BINDING_NAME, Binding, BindingCardinality, BindingFlags,
     GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, PushConstantBlock, ShaderReflection, Slot,
     types::{
         BindingKind, SampleType, ShaderStage, StorageAccess, StorageFormat, TextureDimension,
@@ -16,6 +16,36 @@ fn binding<'a>(module: &'a ShaderReflection, name: &str) -> &'a Binding {
     module
         .binding(name)
         .unwrap_or_else(|| panic!("no binding named {name}"))
+}
+
+fn bounded(count: u32) -> BindingCardinality {
+    BindingCardinality::Bounded(NonZeroU32::new(count).unwrap())
+}
+
+#[test]
+fn resource_arrays_have_their_cardinality() {
+    let module = testdata::reflect_shader_fixture("descriptor_arrays");
+    let found: Vec<_> = module
+        .bindings
+        .iter()
+        .map(|b| (b.name.as_str(), b.slot(), b.cardinality, b.kind))
+        .collect();
+
+    let texture = texture_2d(SampleType::Float { filterable: true });
+    let output = BindingKind::StorageBuffer { read_only: false };
+    assert_eq!(
+        found,
+        [
+            ("single", (0, 0), BindingCardinality::Single, texture),
+            ("bounded", (0, 1), bounded(4), texture),
+            ("output", (0, 2), BindingCardinality::Single, output),
+            ("unbounded", (1, 0), BindingCardinality::Unbounded, texture),
+        ]
+    );
+    let entry = &module.entry_points["csMain"];
+    for found in &module.bindings {
+        assert!(entry.uses(found.slot()), "{}", found.name);
+    }
 }
 
 #[test]
@@ -116,7 +146,7 @@ fn combined_image_samplers() {
         assert_eq!((found.slot(), found.kind), (slot, expected), "{name}");
     }
 
-    assert_eq!(binding(&module, "many").count.map(|c| c.get()), Some(3));
+    assert_eq!(binding(&module, "many").cardinality, bounded(3));
     let entry = &module.entry_points["csMain"];
     for found in &module.bindings {
         assert!(entry.uses(found.slot()), "{}", found.name);
@@ -400,7 +430,7 @@ fn heaps(module: &ShaderReflection) -> Vec<(Slot, BindingKind)> {
         .filter(|b| b.flags.contains(BindingFlags::BINDLESS_HANDLE_SLOT))
         .map(|b| {
             assert_eq!(b.name, BINDLESS_HEAP_BINDING_NAME);
-            assert_eq!(b.count, None);
+            assert_eq!(b.cardinality, BindingCardinality::Unbounded);
             (b.slot(), b.kind)
         })
         .collect()

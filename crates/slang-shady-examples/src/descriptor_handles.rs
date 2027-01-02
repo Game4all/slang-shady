@@ -74,15 +74,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         "Bindings may also alias to the same binding slot, so each aliasing binding has a BindingFlags::ALIASED_SLOT flag"
     );
     for &((set, binding), ref kinds) in &heaps {
-        // A heap is an unbounded array, so reflection has no length for it (`None`): the application
-        // picks the capacity, and gives it as the descriptorCount.
-        let max_size = kinds.iter().map(|x| x.count).max().flatten();
         println!(
-            "  set={set} binding={binding}, stages={:?}, length={max_size:?}",
+            "  set={set} binding={binding}, stages={:?}",
             stages_using(&reflection, (set, binding)),
         );
+        // A heap is `Unbounded`: the application picks its capacity, and gives it as the
+        // descriptorCount.
         for heap in kinds {
-            println!("    {:?}, flags={:?}", heap.kind, heap.flags);
+            println!(
+                "    {:?}, cardinality={:?}, flags={:?}",
+                heap.kind, heap.cardinality, heap.flags
+            );
         }
     }
 

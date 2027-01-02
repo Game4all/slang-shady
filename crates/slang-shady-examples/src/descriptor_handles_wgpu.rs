@@ -2,7 +2,9 @@
 //!
 //! wgpu only allows one type of resource per binding slot. By default, slangc puts textures and
 //! buffers in the same slot when using descriptor handles, so the shader overrides `getDescriptorFromHandle`
-//! to split them up.
+//! to split them up. Read-only and read-write storage buffers still share a slot, which is fine as
+//! they are one type of descriptor: a single read-write entry covers them. The vertex shader reads
+//! from it, so the device needs `Features::VERTEX_WRITABLE_STORAGE`.
 //!
 //! This examples also:
 //! - only uses 2D textures and regular samplers
@@ -19,7 +21,10 @@
 
 use std::error::Error;
 
-use slang_shady::{AttributeArgument, BindingFlags, ShaderReflection, Slot, types::ShaderStage};
+use slang_shady::{
+    AttributeArgument, BindingFlags, ShaderReflection, Slot,
+    types::{BindingKind, ShaderStage},
+};
 
 /// In pipeline order, to print them the same way on every run.
 const STAGES: [ShaderStage; 3] = [
@@ -54,31 +59,43 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "In this example all the descriptor sets are created by slangc to serve as descriptor arrays (hence why they all have a BindingFlags::BINDLESS_HANDLE_SLOT flag)"
     );
-    for heap in &reflection.bindings {
+    // the bindings of a slot are next to each other, one per kind of resource in it
+    for heaps in reflection.bindings.chunk_by(|a, b| a.slot() == b.slot()) {
+        let heap = &heaps[0];
         // if a descriptor binding is used by slang as a bindless heap, it is flagged with the below flag.
         if !heap.flags.contains(BindingFlags::BINDLESS_HANDLE_SLOT) {
             continue;
         }
 
-        // another descriptor in the same slot is something wgpu can't express
-        if heap.flags.contains(BindingFlags::ALIASED_BINDING) {
-            return Err(format!(
-                "set={} binding={} is aliased, wgpu can't express it",
-                heap.set, heap.binding
-            )
-            .into());
-        }
+        let kind = match heaps {
+            [heap] => heap.kind,
+            // storage buffers that only differ by their access: at least one of them writes
+            _ if heaps
+                .iter()
+                .all(|h| matches!(h.kind, BindingKind::StorageBuffer { .. })) =>
+            {
+                BindingKind::StorageBuffer { read_only: false }
+            }
+            // another type of descriptor in the same slot is something wgpu can't express
+            _ => {
+                return Err(format!(
+                    "set={} binding={} is aliased, wgpu can't express it",
+                    heap.set, heap.binding
+                )
+                .into());
+            }
+        };
 
-        // A heap is an unbounded array, so reflection has no length for it (`None`): the application
-        // picks the capacity, and gives it as the `count` of the entry.
+        // A heap is `Unbounded`: the application picks its capacity, and gives it as the `count` of
+        // the entry.
         println!(
-            "  set={} binding={}, stages={:?}, length={:?}",
+            "  set={} binding={}, stages={:?}, cardinality={:?}",
             heap.set,
             heap.binding,
             stages_using(&reflection, heap.slot()),
-            heap.count,
+            heap.cardinality,
         );
-        println!("    {:?}, flags={:?}", heap.kind, heap.flags);
+        println!("    {kind:?}");
     }
 
     // slangc puts the `uniform` parameters of an entry point in the push constants, so each entry point has its own block.
