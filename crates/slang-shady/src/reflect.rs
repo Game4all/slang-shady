@@ -3,12 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use spirv::StorageClass;
-
 use crate::{
     error::{ReflectionError, UnsupportedType},
     slangc_json::{SlangcBinding, SlangcBindingKind, SlangcEntryPoint, SlangcInfo},
-    spirv::{SpirvHeap, SpirvInfo, SpirvVariable, SpirvVariableKind},
+    spirv::{SpirvInfo, SpirvVariable, SpirvVariableKind},
     types::{
         BINDLESS_HEAP_BINDING_NAME, Binding, BindingCardinality, BindingFlags, BindingKind,
         EntryPoint, GLOBAL_LOOSE_UNIFORMS_BINDING_NAME, SampleType, ShaderReflection, Slot,
@@ -64,7 +62,8 @@ use crate::{
 /// ### Bindless heaps
 ///
 /// The reflection json doesn't describe the descriptor arrays that slangc creates for `DescriptorHandle`s,
-/// they come straight from the SPIR-V as unbounded arrays named [`BINDLESS_HEAP_BINDING_NAME`].
+/// they come straight from the SPIR-V. It is slangc's convention that the SPIR-V variables which
+/// are unbounded arrays named [`BINDLESS_HEAP_BINDING_NAME`] are those heaps.
 ///
 /// Each slot gets one [`BindingCardinality::Unbounded`] binding per kind of resource in it, flagged
 /// with [`BindingFlags::BINDLESS_HANDLE_SLOT`].
@@ -76,8 +75,8 @@ use crate::{
 ///
 /// ### Loose globals
 ///
-/// Their implicit buffer is pinpointed by elimination: it is in a `Uniform` storage class slot of
-/// the SPIR-V that no binding of the json has. Since slangc v2026.16 the json also declares the buffer's slot (in 'globalScope'), which helps settle the choice.
+/// Their implicit buffer is pinpointed by elimination: it is in a uniform buffer slot of the
+/// SPIR-V that no binding of the json has, the heaps aside. Since slangc v2026.16 the json also declares the buffer's slot (in 'globalScope'), which helps settle the choice.
 ///
 /// | json has loose globals | such slots                        | result                                        |
 /// |------------------------|-----------------------------------|-----------------------------------------------|
@@ -103,24 +102,27 @@ pub(crate) fn reflect_shader(
 ) -> Result<ShaderReflection, ReflectionError> {
     let entry_points = reflect_entry_points(slangc.entry_points, &spirv)?;
 
+    // the json doesn't describe the heaps, they are kept apart from the variables it may declare
+    let (heaps, variables): (Vec<_>, Vec<_>) =
+        spirv.variables.iter().partition(|v| is_bindless_heap(v));
+
     // when several variables share a slot, the last one declared describes it
-    let variables: HashMap<Slot, &SpirvVariable> =
-        spirv.variables.iter().map(|v| (v.slot, v)).collect();
+    let by_slot: HashMap<Slot, &SpirvVariable> = variables.iter().map(|&v| (v.slot, v)).collect();
 
     let mut bindings: Vec<Binding> = slangc
         .bindings
         .into_iter()
         .map(|declared| {
-            let found = variables.get(&declared.slot).copied();
+            let found = by_slot.get(&declared.slot).copied();
             reflect_binding(declared, found)
         })
         .collect();
 
     if slangc.has_loose_globals {
-        let loose_globals = find_loose_globals(&bindings, &spirv, slangc.loose_globals_slot)?;
+        let loose_globals = find_loose_globals(&bindings, &variables, slangc.loose_globals_slot)?;
         bindings.extend(loose_globals);
     }
-    bindings.extend(reflect_bindless_heaps(&spirv.bindless_heaps)?);
+    bindings.extend(reflect_bindless_heaps(&heaps)?);
     bindings.sort_by_key(Binding::slot);
 
     // flag bindings which share an aliased slot
@@ -184,7 +186,7 @@ fn reflect_binding(declared: SlangcBinding, found: Option<&SpirvVariable>) -> Bi
     let found = found.map(|variable| variable.kind);
     // sampled with depth comparison, the json doesn't tell
     let sample_type = |declared| match found {
-        Some(Found::Image { compared: true }) => SampleType::Depth,
+        Some(Found::Image { compared: true, .. }) => SampleType::Depth,
         _ => declared,
     };
 
@@ -214,7 +216,7 @@ fn reflect_binding(declared: SlangcBinding, found: Option<&SpirvVariable>) -> Bi
         },
         Declared::StorageTexture { dimension } => {
             let (format, access) = match found {
-                Some(Found::StorageImage { format, access }) => (format, access),
+                Some(Found::StorageImage { format, access, .. }) => (format, access),
                 _ => (None, StorageAccess::ReadWrite),
             };
             BindingKind::StorageTexture {
@@ -250,28 +252,93 @@ fn flag_aliased_bindings(bindings: &mut [Binding]) {
     }
 }
 
+/// Whether slangc declared the variable to back `DescriptorHandle`s. SPIR-V has no notion of such a
+/// heap: it is an array like any other, told apart by slangc's naming convention.
+fn is_bindless_heap(variable: &SpirvVariable) -> bool {
+    variable.unbounded && variable.name.as_deref() == Some(BINDLESS_HEAP_BINDING_NAME)
+}
+
+/// The kinds of resource in a heap of such elements: two for a texture that is sampled both with
+/// and without depth comparison, else one. `None` if they have no [`BindingKind`].
+fn determine_heap_kinds(element: SpirvVariableKind) -> Option<Vec<BindingKind>> {
+    use SpirvVariableKind as Found;
+
+    let kind = match element {
+        Found::UniformBuffer => BindingKind::UniformBuffer,
+        Found::StorageBuffer { read_only } => BindingKind::StorageBuffer { read_only },
+        Found::Sampler { compared } => BindingKind::Sampler {
+            comparison: compared,
+        },
+        Found::StorageImage {
+            dimension,
+            format,
+            access,
+        } => BindingKind::StorageTexture {
+            dimension: dimension?,
+            format,
+            access,
+        },
+        Found::Image {
+            dimension,
+            sample_type,
+            multisampled,
+            combined,
+            compared,
+            plain,
+        } => {
+            let dimension = dimension?;
+            // handles of one texture type share their heap, so it can be read both ways
+            let sample_types = match (compared, plain) {
+                (false, _) => vec![sample_type],
+                (true, false) => vec![SampleType::Depth],
+                (true, true) => vec![SampleType::Depth, sample_type],
+            };
+            let texture = |sample_type| {
+                if combined {
+                    BindingKind::CombinedImageSampler {
+                        dimension,
+                        sample_type,
+                        multisampled,
+                    }
+                } else {
+                    BindingKind::Texture {
+                        dimension,
+                        sample_type,
+                        multisampled,
+                    }
+                }
+            };
+            return Some(sample_types.into_iter().map(texture).collect());
+        }
+        Found::Other => return None,
+    };
+    Some(vec![kind])
+}
+
 /// One binding per slot and kind of the `DescriptorHandle` heaps.
-fn reflect_bindless_heaps(heaps: &[SpirvHeap]) -> Result<Vec<Binding>, UnsupportedType> {
+fn reflect_bindless_heaps(heaps: &[&SpirvVariable]) -> Result<Vec<Binding>, UnsupportedType> {
     let mut seen = HashSet::new();
     let mut bindings = Vec::new();
 
     for heap in heaps {
-        let kind = heap.kind.map_err(|()| UnsupportedType {
+        let kinds = determine_heap_kinds(heap.kind).ok_or_else(|| UnsupportedType {
             name: BINDLESS_HEAP_BINDING_NAME.into(),
             detail: "can't describe a `DescriptorHandle` to this kind of resource".into(),
         })?;
 
-        // handles of different types can be alike once reduced to a kind
-        if seen.insert((heap.slot, kind)) {
-            bindings.push(Binding {
-                name: BINDLESS_HEAP_BINDING_NAME.into(),
-                set: heap.slot.0,
-                binding: heap.slot.1,
-                cardinality: BindingCardinality::Unbounded,
-                kind,
-                attributes: Vec::new(),
-                flags: BindingFlags::BINDLESS_HANDLE_SLOT,
-            });
+        for kind in kinds {
+            // handles of different types can be alike once reduced to a kind
+            if seen.insert((heap.slot, kind)) {
+                bindings.push(Binding {
+                    name: BINDLESS_HEAP_BINDING_NAME.into(),
+                    set: heap.slot.0,
+                    binding: heap.slot.1,
+                    cardinality: BindingCardinality::Unbounded,
+                    kind,
+                    attributes: Vec::new(),
+                    flags: BindingFlags::BINDLESS_HANDLE_SLOT,
+                });
+            }
         }
     }
     Ok(bindings)
@@ -285,14 +352,13 @@ fn reflect_bindless_heaps(heaps: &[SpirvHeap]) -> Result<Vec<Binding>, Unsupport
 /// global was optimized out.
 fn find_loose_globals(
     described: &[Binding],
-    spirv: &SpirvInfo,
+    variables: &[&SpirvVariable],
     declared: Option<Slot>,
 ) -> Result<Option<Binding>, UnsupportedType> {
     let described: HashSet<Slot> = described.iter().map(Binding::slot).collect();
-    let undescribed: HashSet<Slot> = spirv
-        .variables
+    let undescribed: HashSet<Slot> = variables
         .iter()
-        .filter(|v| v.class == StorageClass::Uniform && !described.contains(&v.slot))
+        .filter(|v| v.kind == SpirvVariableKind::UniformBuffer && !described.contains(&v.slot))
         .map(|v| v.slot)
         .collect();
 
@@ -332,10 +398,24 @@ mod tests {
         types::{PushConstantBlock, ShaderStage, StorageFormat, TextureDimension},
     };
 
-    fn heap(slot: Slot, kind: BindingKind) -> SpirvHeap {
-        SpirvHeap {
+    fn heap(slot: Slot, element: SpirvVariableKind) -> SpirvVariable {
+        SpirvVariable {
+            name: Some(BINDLESS_HEAP_BINDING_NAME.into()),
             slot,
-            kind: Ok(kind),
+            unbounded: true,
+            kind: element,
+        }
+    }
+
+    /// A 2D texture that is sampled with depth comparison, and also without it if `plain`.
+    fn depth_texture(plain: bool) -> SpirvVariableKind {
+        SpirvVariableKind::Image {
+            dimension: Some(TextureDimension::D2),
+            sample_type: SampleType::Float { filterable: true },
+            multisampled: false,
+            combined: false,
+            compared: true,
+            plain,
         }
     }
 
@@ -350,12 +430,17 @@ mod tests {
         }
     }
 
-    fn variable(slot: Slot, class: StorageClass, kind: SpirvVariableKind) -> SpirvVariable {
-        SpirvVariable { slot, class, kind }
+    fn variable(slot: Slot, kind: SpirvVariableKind) -> SpirvVariable {
+        SpirvVariable {
+            name: None,
+            slot,
+            unbounded: false,
+            kind,
+        }
     }
 
     fn uniform_buffer(slot: Slot) -> SpirvVariable {
-        variable(slot, StorageClass::Uniform, SpirvVariableKind::Other)
+        variable(slot, SpirvVariableKind::UniformBuffer)
     }
 
     fn compute_entry(name: &str, push_constant_size: Option<u32>) -> SlangcEntryPoint {
@@ -489,7 +574,6 @@ mod tests {
         let storage = Declared::StorageTexture {
             dimension: TextureDimension::D2,
         };
-        let constant = StorageClass::UniformConstant;
         let reflection = reflect_shader(
             SlangcInfo {
                 bindings: vec![
@@ -502,12 +586,12 @@ mod tests {
             },
             SpirvInfo {
                 variables: vec![
-                    variable((0, 0), constant, Found::Image { compared: true }),
-                    variable((0, 1), constant, Found::Sampler { compared: true }),
+                    variable((0, 0), depth_texture(false)),
+                    variable((0, 1), Found::Sampler { compared: true }),
                     variable(
                         (0, 2),
-                        constant,
                         Found::StorageImage {
+                            dimension: Some(TextureDimension::D2),
                             format: Some(StorageFormat::R32Float),
                             access: StorageAccess::WriteOnly,
                         },
@@ -544,13 +628,7 @@ mod tests {
 
     #[test]
     fn the_last_variable_of_an_aliased_slot_describes_it() {
-        let sampler = |compared| {
-            variable(
-                (0, 0),
-                StorageClass::UniformConstant,
-                SpirvVariableKind::Sampler { compared },
-            )
-        };
+        let sampler = |compared| variable((0, 0), SpirvVariableKind::Sampler { compared });
         let reflection = with_loose_globals(
             vec![declared("s", (0, 0), SlangcBindingKind::Sampler)],
             vec![sampler(false), sampler(true)],
@@ -642,17 +720,17 @@ mod tests {
 
     #[test]
     fn heaps_have_one_binding_per_slot_and_kind() {
-        let buffer = BindingKind::StorageBuffer { read_only: true };
-        let sampler = BindingKind::Sampler { comparison: false };
+        let buffers = SpirvVariableKind::StorageBuffer { read_only: true };
+        let samplers = SpirvVariableKind::Sampler { compared: false };
         let reflection = reflect_shader(
             SlangcInfo::default(),
             SpirvInfo {
-                bindless_heaps: vec![
-                    heap((1, 2), buffer),
-                    heap((1, 0), sampler),
-                    heap((1, 2), BindingKind::UniformBuffer),
-                    heap((1, 2), buffer),
-                    heap((1, 0), sampler),
+                variables: vec![
+                    heap((1, 2), buffers),
+                    heap((1, 0), samplers),
+                    heap((1, 2), SpirvVariableKind::UniformBuffer),
+                    heap((1, 2), buffers),
+                    heap((1, 0), samplers),
                 ],
                 ..Default::default()
             },
@@ -664,6 +742,8 @@ mod tests {
             .iter()
             .map(|b| (b.slot(), b.kind, b.flags))
             .collect();
+        let buffer = BindingKind::StorageBuffer { read_only: true };
+        let sampler = BindingKind::Sampler { comparison: false };
         // the sampler is repeated but is one kind, so its slot isn't aliased
         let alone = BindingFlags::BINDLESS_HANDLE_SLOT;
         let aliased = alone | BindingFlags::ALIASED_BINDING;
@@ -712,10 +792,7 @@ mod tests {
     #[test]
     fn a_heap_without_a_binding_kind_is_an_error() {
         let spirv = SpirvInfo {
-            bindless_heaps: vec![SpirvHeap {
-                slot: (1, 2),
-                kind: Err(()),
-            }],
+            variables: vec![heap((1, 2), SpirvVariableKind::Other)],
             ..Default::default()
         };
         assert!(matches!(
@@ -732,8 +809,10 @@ mod tests {
                 ..Default::default()
             },
             SpirvInfo {
-                variables: vec![uniform_buffer((0, 0))],
-                bindless_heaps: vec![heap((1, 2), BindingKind::UniformBuffer)],
+                variables: vec![
+                    uniform_buffer((0, 0)),
+                    heap((1, 2), SpirvVariableKind::UniformBuffer),
+                ],
                 ..Default::default()
             },
         )
@@ -745,5 +824,51 @@ mod tests {
                 (BINDLESS_HEAP_BINDING_NAME, (1, 2)),
             ]
         );
+    }
+
+    #[test]
+    fn a_texture_heap_sampled_both_ways_holds_two_kinds() {
+        let spirv = SpirvInfo {
+            variables: vec![heap((1, 2), depth_texture(true))],
+            ..Default::default()
+        };
+        let reflection = reflect_shader(SlangcInfo::default(), spirv).unwrap();
+
+        let texture = |sample_type| BindingKind::Texture {
+            dimension: TextureDimension::D2,
+            sample_type,
+            multisampled: false,
+        };
+        let found: Vec<_> = reflection.bindings.iter().map(|b| b.kind).collect();
+        assert_eq!(
+            found,
+            [
+                texture(SampleType::Depth),
+                texture(SampleType::Float { filterable: true }),
+            ]
+        );
+        for binding in &reflection.bindings {
+            assert!(binding.flags.contains(BindingFlags::ALIASED_BINDING));
+        }
+    }
+
+    #[test]
+    fn only_unbounded_arrays_with_the_heap_name_are_heaps() {
+        let sampler = SpirvVariableKind::Sampler { compared: false };
+        let bounded = SpirvVariable {
+            unbounded: false,
+            ..heap((0, 0), sampler)
+        };
+        let renamed = SpirvVariable {
+            name: Some("samplers".into()),
+            ..heap((0, 1), sampler)
+        };
+        let spirv = SpirvInfo {
+            variables: vec![bounded, renamed],
+            ..Default::default()
+        };
+        // the json declares neither, so they aren't in the output
+        let reflection = reflect_shader(SlangcInfo::default(), spirv).unwrap();
+        assert!(reflection.bindings.is_empty());
     }
 }

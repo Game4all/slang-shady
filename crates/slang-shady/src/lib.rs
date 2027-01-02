@@ -8,7 +8,8 @@ mod slangc_json;
 mod spirv;
 pub mod types;
 
-pub use error::{ReflectionError, SpirvError, UnsupportedType};
+pub use error::{ReflectionError, UnsupportedType};
+pub use spirv::SpirvError;
 pub use spirv::get_spirv_words;
 pub use types::{
     Attribute, AttributeArgument, BINDLESS_HEAP_BINDING_NAME, Binding, BindingCardinality,
